@@ -1,0 +1,468 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>哔哩哔哩</title></head>
+<body>
+<script>
+/**
+ * 哔哩哔哩媒体插件（Mustard 插件规范 spec 1.0）
+ *
+ * 链路：短链 → BV 号 → nav 取 wbi 密钥 → wbi 签名 view 取 cid
+ *      → wbi 签名 playurl（qn=120 / fnval=4048）取 DASH
+ *      → 拿不到 DASH 就降级 playurl（qn=64 / fnval=1）取单文件 mp4
+ *
+ * 降级原因一律写进 notice，不静默降质。
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return N.session(); } catch (e) { return ''; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      device: function (a) { try { return JSON.parse(N.device(JSON.stringify(a || {}))); } catch (e) { return {}; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  /* ───────────────────────────── 小工具 ───────────────────────────── */
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    payload.notice = payload.notice || '';
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
+  }
+
+  /** 宿主设置值：新桥返回字符串，旧桥返回 { value } —— 两种都吃 */
+  async function setting(key, def) {
+    try {
+      var v = await mustard.setting(key);
+      if (v && typeof v === 'object' && 'value' in v) v = v.value;
+      if (v === undefined || v === null || v === '') return def;
+      return String(v);
+    } catch (e) { return def; }
+  }
+
+  function pick(o) {
+    if (!o) return null;
+    if (typeof o === 'object') return o;
+    try { return JSON.parse(o); } catch (e) { return null; }
+  }
+  function isObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+  function hostOf(u) { try { return new URL(u).hostname; } catch (e) { return ''; } }
+
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  var HDR = { 'Referer': 'https://www.bilibili.com/', 'User-Agent': UA, 'Origin': 'https://www.bilibili.com' };
+
+  /* ───────────── md5（WebView 的 Web Crypto 没有 MD5，只能自己算） ───────────── */
+  function md5(src) {
+    function add(a, b) { return (a + b) & 0xffffffff; }
+    function rol(n, c) { return (n << c) | (n >>> (32 - c)); }
+    var bytes = [], i, c;
+    for (i = 0; i < src.length; i++) {
+      c = src.charCodeAt(i);
+      if (c < 0x80) bytes.push(c);
+      else if (c < 0x800) bytes.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+      else if (c < 0xd800 || c >= 0xe000) bytes.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      else {
+        i++;
+        c = 0x10000 + (((c & 0x3ff) << 10) | (src.charCodeAt(i) & 0x3ff));
+        bytes.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+      }
+    }
+    var len = bytes.length, buf = bytes.slice();
+    buf.push(0x80);
+    while (buf.length % 64 !== 56) buf.push(0);
+    var bits = len * 8;
+    for (i = 0; i < 4; i++) buf.push((bits >>> (i * 8)) & 0xff);
+    for (i = 0; i < 4; i++) buf.push(Math.floor(bits / 0x100000000 / Math.pow(2, i * 8)) & 0xff);
+
+    var S = [
+      7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21
+    ];
+    var K = [];
+    for (i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) & 0xffffffff;
+
+    var a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    for (var off = 0; off < buf.length; off += 64) {
+      var X = [];
+      for (i = 0; i < 16; i++) {
+        X[i] = buf[off + i * 4] | (buf[off + i * 4 + 1] << 8) | (buf[off + i * 4 + 2] << 16) | (buf[off + i * 4 + 3] << 24);
+      }
+      var A = a0, B = b0, C = c0, D = d0, f, g, t;
+      for (i = 0; i < 64; i++) {
+        if (i < 16) { f = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { f = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { f = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { f = C ^ (B | ~D); g = (7 * i) % 16; }
+        t = D; D = C; C = B;
+        B = add(B, rol(add(add(add(A, f), K[i]), X[g]), S[i]));
+        A = t;
+      }
+      a0 = add(a0, A); b0 = add(b0, B); c0 = add(c0, C); d0 = add(d0, D);
+    }
+    function hex(n) {
+      var s = '';
+      for (var j = 0; j < 4; j++) {
+        var b = (n >>> (j * 8)) & 0xff;
+        s += (b < 16 ? '0' : '') + b.toString(16);
+      }
+      return s;
+    }
+    return hex(a0) + hex(b0) + hex(c0) + hex(d0);
+  }
+
+  /* ───────────────────────────── wbi 签名 ───────────────────────────── */
+
+  // 标准 mixinKey 置换表（64 项）
+  var MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52
+  ];
+
+  function keyOfUrl(u) {
+    if (!u) return '';
+    var f = String(u).split('?')[0].split('/').pop() || '';
+    var dot = f.lastIndexOf('.');
+    return dot > 0 ? f.slice(0, dot) : f;
+  }
+
+  function mixinKey(imgKey, subKey) {
+    var raw = String(imgKey || '') + String(subKey || ''), out = '';
+    for (var i = 0; i < MIXIN_TAB.length; i++) out += raw.charAt(MIXIN_TAB[i]);
+    return out.slice(0, 32);
+  }
+
+  function encWbi(params, mk) {
+    params.wts = Math.round(Date.now() / 1000);
+    var q = Object.keys(params).sort().map(function (k) {
+      var v = String(params[k]).replace(/[!'()*]/g, '');
+      return encodeURIComponent(k) + '=' + encodeURIComponent(v);
+    }).join('&');
+    return q + '&w_rid=' + md5(q + mk);
+  }
+
+  /* ───────────────────────────── 接口调用 ───────────────────────────── */
+
+  /** nav：同时拿登录态与 wbi 密钥（未登录时 code=-101，但 data.wbi_img 仍然给） */
+  async function fetchNav() {
+    var out = { isLogin: false, imgKey: '', subKey: '', uname: '' };
+    try {
+      var r = await mustard.request({ url: 'https://api.bilibili.com/x/web-interface/nav', headers: HDR, as: 'json', timeoutSec: 12 });
+      var d = (pick(r.body) || {}).data;
+      if (!isObject(d)) return out;
+      out.isLogin = d.isLogin === true || (d.isLogin !== false && !!d.mid);
+      var wi = isObject(d.wbi_img) ? d.wbi_img : {};
+      out.imgKey = keyOfUrl(wi.img_url);
+      out.subKey = keyOfUrl(wi.sub_url);
+      out.uname = d.uname || '';
+    } catch (e) { /* 探测失败当未登录，走无签名路径 */ }
+    return out;
+  }
+
+  /**
+   * view：优先签名版 /x/web-interface/wbi/view —— 明文 /x/web-interface/view 在
+   * 风控 IP 上会返回 412（HTML 反爬页），签名版不会。
+   */
+  async function fetchView(v, mk) {
+    var tries = [];
+    if (mk && mk.length >= 32) {
+      var p = v.isAid ? { aid: v.value } : { bvid: v.value };
+      tries.push('https://api.bilibili.com/x/web-interface/wbi/view?' + encWbi(p, mk));
+    }
+    tries.push('https://api.bilibili.com/x/web-interface/view?' + (v.isAid ? 'aid=' + v.value : 'bvid=' + v.value));
+
+    var lastStatus = 0, lastMsg = '';
+    for (var i = 0; i < tries.length; i++) {
+      try {
+        var r = await mustard.request({ url: tries[i], headers: HDR, as: 'json', timeoutSec: 15 });
+        lastStatus = r.status || 0;
+        var j = pick(r.body);
+        if (isObject(j) && j.code === 0 && isObject(j.data)) return { data: j.data, status: r.status, tried: i + 1 };
+        if (isObject(j)) { lastMsg = j.message || ''; lastStatus = lastStatus || 0; }
+        else if (r.status === 412) { lastMsg = 'HTTP 412'; }
+      } catch (e) { lastMsg = String((e && e.message) || e); }
+    }
+    return { error: { status: lastStatus, message: lastMsg } };
+  }
+
+  async function playurlWbi(v, cid, qn, fnval, mk) {
+    var p = { cid: cid, qn: qn, fnver: 0, fourk: qn >= 120 ? 1 : 0, fnval: fnval };
+    if (v.isAid) p.avid = v.value; else p.bvid = v.value;
+    var r = await mustard.request({
+      url: 'https://api.bilibili.com/x/player/wbi/playurl?' + encWbi(p, mk),
+      headers: HDR, as: 'json', timeoutSec: 20
+    });
+    var j = pick(r.body);
+    if (!isObject(j) || j.code !== 0 || !isObject(j.data)) {
+      return { err: (isObject(j) ? (j.message || ('code ' + j.code)) : ('HTTP ' + r.status)) };
+    }
+    return { data: j.data };
+  }
+
+  async function playurlPlain(v, cid, qn, fnval) {
+    var q = (v.isAid ? 'avid=' + v.value : 'bvid=' + v.value) + '&cid=' + cid + '&qn=' + qn + '&fnval=' + fnval + '&fnver=0&fourk=0';
+    var r = await mustard.request({ url: 'https://api.bilibili.com/x/player/playurl?' + q, headers: HDR, as: 'json', timeoutSec: 20 });
+    var j = pick(r.body);
+    if (!isObject(j) || j.code !== 0 || !isObject(j.data)) return null;
+    return j.data;
+  }
+
+  /* ───────────────────────────── 结果挑选 ───────────────────────────── */
+
+  // 可直连的常规 CDN；PCDN（mountaintoys / szbdyd 之类）优先用 backupUrl 里的常规域名
+  var GOOD_HOST = /(^|\.)(bilivideo\.com|bilivideo\.cn|hdslb\.com|biliapi\.net|akamaized\.net)$/i;
+
+  function pickPlayable(track) {
+    var cands = [];
+    var base = track.baseUrl || track.base_url || '';
+    if (base) cands.push(base);
+    (track.backupUrl || track.backup_url || []).forEach(function (u) { if (u) cands.push(u); });
+    for (var i = 0; i < cands.length; i++) {
+      if (GOOD_HOST.test(hostOf(cands[i]))) return { url: cands[i], pcdn: false };
+    }
+    return { url: cands[0] || '', pcdn: !!cands[0] };
+  }
+
+  /** 视频轨：先比高度（或画质 id），同档优先 avc(7)→hevc(12)→其它，再比码率 */
+  function bestStreams(dash) {
+    if (!isObject(dash)) return null;
+    var vs = (dash.video || []).slice();
+    var as = (dash.audio || []).slice();
+    if (!vs.length) return null;
+    var rank = function (c) { return c === 7 ? 0 : (c === 12 ? 1 : 2); };
+    vs.sort(function (a, b) {
+      var h = (b.height || 0) - (a.height || 0);
+      if (h !== 0) return h;
+      var r = rank(a.codecid) - rank(b.codecid);
+      return r !== 0 ? r : ((b.bandwidth || 0) - (a.bandwidth || 0));
+    });
+    as.sort(function (a, b) { return (b.bandwidth || 0) - (a.bandwidth || 0); });
+    return { v: vs[0], a: as[0] || null };
+  }
+
+  function qnLabel(qn) {
+    var map = {
+      6: '240P', 16: '360P', 32: '480P', 64: '720P', 74: '720P60',
+      80: '1080P', 112: '1080P+', 116: '1080P60', 120: '4K', 125: 'HDR', 126: '杜比视界', 127: '8K'
+    };
+    var k = Number(qn);
+    if (!k) return '';
+    return map[k] || ('qn' + k);
+  }
+
+  function labelOf(data, track) {
+    var byQn = qnLabel(data && data.quality);
+    if (byQn) return byQn;
+    if (track && track.height) return track.height + 'p';
+    return 'dash';
+  }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url');
+  if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  try {
+    /* ① 短链 → 真实链接（宿主自动跟随 302，最终地址从页面内容里认） */
+    var m = /\/video\/(BV[0-9A-Za-z]{10})/i.exec(target) || /(BV[0-9A-Za-z]{10})/i.exec(target);
+    var av = /\/video\/av(\d+)/i.exec(target);
+    if (!m && !av && /(b23\.tv|bili2233\.cn)/i.test(target)) {
+      var r0 = await mustard.request({ url: target, as: 'text', headers: HDR, timeoutSec: 15 });
+      var body0 = r0.body || '';
+      var m0 = /\/video\/(BV[0-9A-Za-z]{10})/i.exec(body0) || /(BV[0-9A-Za-z]{10})/i.exec(body0);
+      var a0 = /\/video\/av(\d+)/i.exec(body0);
+      if (m0) { m = m0; av = null; }
+      else if (a0) { av = a0; m = null; }
+    }
+    if (!m && !av) { fail('PARSE_FAILED', '识别不出视频号（支持 /video/BV…、/video/av…、b23.tv 短链）'); return; }
+
+    var v = m ? { value: m[1], isAid: false } : { value: av[1], isAid: true };
+
+    /* ② 密钥 + 登录态 */
+    var nav = await fetchNav();
+    var mk = mixinKey(nav.imgKey, nav.subKey);
+    var wbiReady = mk.length >= 32;
+
+    /* ③ 详情 */
+    var view = await fetchView(v, mk);
+    if (!view.data) {
+      var st = view.error && view.error.status;
+      if (st === 412) { fail('BLOCKED', 'B 站风控（HTTP 412）：当前网络被限流，换网络或登录后再试'); return; }
+      if (st === 404) { fail('REMOVED', '视频不存在或已删除'); return; }
+      fail('PARSE_FAILED', '取详情失败：' + ((view.error && view.error.message) || '未知错误'));
+      return;
+    }
+
+    var d = view.data;
+    var cover = d.pic || d.pic_url || '';
+    var title = d.title || ('bilibili ' + v.value);
+    var author = (d.owner && d.owner.name) || '';
+    var authorId = String((d.owner && d.owner.mid) || '');
+    var ts = d.pubdate || 0;
+    var bvid = d.bvid || (v.isAid ? '' : v.value);
+    if (bvid) v = { value: bvid, isAid: false };
+
+    var pages = (d.pages && d.pages.length) ? d.pages : [{ cid: d.cid, page: 1, part: title }];
+    if (!pages.length || !pages[0].cid) { fail('PARSE_FAILED', '没有分P信息'); return; }
+
+    var want = (await setting('pageIndex', '1')).trim().toLowerCase();
+    var chosen = want === 'all' ? pages : [pages[Math.max(0, (parseInt(want, 10) || 1) - 1)] || pages[0]];
+
+    /* ④ 逐 P 取流 */
+    var media = [];
+    var usedDash = false, usedLow = false, usedPlain = false, pcdnUsed = false, lastPlayErr = '';
+
+    for (var i = 0; i < chosen.length; i++) {
+      var p = chosen[i];
+      var cid = String(p.cid);
+      var item = null;
+
+      // ④-1 签名 DASH（qn=120，拿不到画质服务端会给能给的最高）
+      if (wbiReady) {
+        var hi = null;
+        try { hi = await playurlWbi(v, cid, 120, 4048, mk); } catch (e) { hi = { err: String((e && e.message) || e) }; }
+        if (hi && hi.data) {
+          var bs = bestStreams(hi.data.dash);
+          if (bs) {
+            var pv = pickPlayable(bs.v);
+            var pa = bs.a ? pickPlayable(bs.a) : null;
+            if (pv.pcdn || (pa && pa.pcdn)) pcdnUsed = true;
+            item = {
+              url: pv.url,
+              kind: 'video',
+              quality: labelOf(hi.data, bs.v),
+              thumbnail: cover,
+              audioUrl: pa ? pa.url : '',
+              audioHeaders: HDR,
+              isHls: false,
+              headers: HDR
+            };
+            usedDash = true;
+          }
+        } else if (hi && hi.err) {
+          lastPlayErr = hi.err;
+        }
+      }
+
+      // ④-2 降级单文件（qn=64 / fnval=1）：DASH 拿不到时用，服务端自己决定实际码率
+      if (!item) {
+        var low = null;
+        try { low = wbiReady ? await playurlWbi(v, cid, 64, 1, mk) : { data: await playurlPlain(v, cid, 64, 1) }; }
+        catch (e) { low = null; }
+        if (!low || !low.data) {
+          try { low = { data: await playurlPlain(v, cid, 64, 1) }; usedPlain = true; } catch (e) { low = null; }
+        }
+        var ld = low && low.data;
+        if (ld) {
+          var durl = ld.durl || [];
+          if (durl.length) {
+            var best = durl[0];
+            for (var k = 1; k < durl.length; k++) if ((durl[k].size || 0) > (best.size || 0)) best = durl[k];
+            item = {
+              url: best.url,
+              kind: 'video',
+              quality: qnLabel(best.quality || ld.quality) || 'progressive',
+              thumbnail: cover,
+              size: best.size || 0,
+              isHls: false,
+              headers: HDR
+            };
+            usedLow = true;
+          } else if (ld.dash) {
+            var bs2 = bestStreams(ld.dash);
+            if (bs2) {
+              var pv2 = pickPlayable(bs2.v);
+              var pa2 = bs2.a ? pickPlayable(bs2.a) : null;
+              if (pv2.pcdn || (pa2 && pa2.pcdn)) pcdnUsed = true;
+              item = {
+                url: pv2.url,
+                kind: 'video',
+                quality: labelOf(ld, bs2.v),
+                thumbnail: cover,
+                audioUrl: pa2 ? pa2.url : '',
+                audioHeaders: HDR,
+                isHls: false,
+                headers: HDR
+              };
+              usedDash = true;
+              usedLow = true;
+            }
+          }
+        }
+      }
+
+      if (!item || !item.url) continue;
+      item.index = i + 1;
+      item.total = chosen.length;
+      media.push(item);
+    }
+
+    if (!media.length) {
+      fail('LOGIN_REQUIRED', '没有取到可下载地址' + (lastPlayErr ? '（' + lastPlayErr + '）' : '') + '，通常需要登录或大会员');
+      return;
+    }
+
+    /* ⑤ 降级说明 */
+    var notices = [];
+    if (!nav.isLogin) notices.push('未登录：最高只到 720P 左右（登录后可到 1080P/4K，4K 仍需大会员）');
+    if (!wbiReady) notices.push('wbi 密钥没取到，已退回无签名 playurl');
+    if (usedLow) notices.push('签名 DASH 不可用，已降级单文件 mp4（画质由服务端决定）');
+    if (usedPlain) notices.push('签名接口失败，用的是旧版 playurl 端点');
+    if (usedDash) notices.push('DASH 分轨：已附音频轨，下载时宿主自动合轨');
+    if (pcdnUsed) notices.push('媒体地址落在 B 站 PCDN 域名，个别网络下若下载失败可重试');
+    if (view.tried > 1) notices.push('签名版详情接口失败，已退回旧端点');
+
+    finish({
+      ok: true,
+      title: title,
+      meta: {
+        platform: 'bilibili',
+        title: title,
+        author: author,
+        authorId: authorId,
+        timestamp: ts,
+        quality: media[0].quality || ''
+      },
+      media: media,
+      folder: title,
+      notice: notices.join('；') || '已取到当前账号可见的最高画质'
+    });
+  } catch (e) {
+    fail('PARSE_FAILED', String((e && e.message) || e));
+  }
+})();
+</script>
+</body>
+</html>

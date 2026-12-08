@@ -1,0 +1,282 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>微博</title></head>
+<body>
+<script>
+/**
+ * 微博插件（Mustard 插件规范 spec 1.0）
+ *
+ * 能拿：九宫格图（pics[].large 起点，能探测到 orj1080/mw2000 就用更大的）、
+ *      视频直链 page_info.media_info（hd 优先）+ page_pic 封面、视频页兜底捞 mp4
+ * 拿不到：付费/仅粉丝可见内容、需要登录的受限微博（接口返回空 data）
+ * 降级：图床档位探测失败 → 保留接口给的 large；无 media_info → 试 urls.mp4_*
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return N.session(); } catch (e) { return ''; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      device: function (a) { try { return JSON.parse(N.device(JSON.stringify(a || {}))); } catch (e) { return {}; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    payload.notice = payload.notice || '';
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
+  }
+  async function setting(key, def) {
+    try {
+      var v = await mustard.setting(key);
+      if (v && typeof v === 'object' && 'value' in v) v = v.value;
+      if (v === undefined || v === null || v === '') return def;
+      return String(v);
+    } catch (e) { return def; }
+  }
+
+  var UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
+  var IMG_REF = { 'Referer': 'https://weibo.com/', 'User-Agent': UA };
+
+  /* ───────────────────── 图床档位 ───────────────────── */
+  // 微博同一 pid 换档位只改路径段：orj1080(原图) > mw2000 > large > bmiddle
+  var SPEC_RE = /\/(orj1080|mw2000|large|bmiddle|thumbnail|thumb150|square|wap\d+)\//;
+  function specUrl(u, spec) {
+    if (!SPEC_RE.test(u)) return u;
+    return u.replace(SPEC_RE, '/' + spec + '/');
+  }
+
+  /** 只发 HEAD：能连上、2xx/3xx 就算这档存在；桥不支持时返回 null（未知） */
+  async function headOk(u) {
+    try {
+      var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: IMG_REF, timeoutSec: 8 });
+      var s = r.status || 0;
+      if (!s) return null;
+      return s >= 200 && s < 400;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // 用一个样本探一次，决定整批的档位（每张都探太慢，HTTP HEAD 也是要钱的）
+  async function decideSpec(sample, maxSpecOn) {
+    var m = SPEC_RE.exec(sample || '');
+    if (!maxSpecOn) return { spec: (m && m[1]) || '', quality: (m && m[1]) || 'unknown', degraded: false };
+    var chain = ['orj1080', 'mw2000', 'large'];
+    for (var i = 0; i < chain.length; i++) {
+      var ok = await headOk(specUrl(sample, chain[i]));
+      if (ok === true) return { spec: chain[i], quality: chain[i], degraded: chain[i] !== 'orj1080' };
+      if (ok === null) return { spec: chain[i], quality: chain[i], degraded: true, unknown: true };
+    }
+    return { spec: (m && m[1]) || '', quality: (m && m[1]) || 'unknown', degraded: true };
+  }
+
+  /* ───────────────────── 主流程 ───────────────────── */
+
+  var target = arg('url');
+  if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  try {
+    /* ① 短链：宿主已跟随 302，最终地址从页面内容里认 */
+    if (/t\.cn\//.test(target)) {
+      var head = await mustard.request({ url: target, as: 'text', headers: { 'User-Agent': UA }, timeoutSec: 15 });
+      var hb = head.body || '';
+      var sm = /(?:status|detail)\/([A-Za-z0-9]{6,})/.exec(hb) ||
+        /"id"\s*:\s*"?(\d{15,20})/.exec(hb) ||
+        /weibo\.(?:com|cn)\/\d+\/([A-Za-z0-9]{6,})/.exec(hb);
+      if (sm) target = 'https://m.weibo.cn/status/' + sm[1];
+    }
+
+    /* ② 视频页 / tv 页：没有 status JSON，直接从页面里捞 mp4 */
+    if (/video\.weibo\.com|h5\.video\.weibo\.com/.test(target)) {
+      var page = await mustard.request({ url: target, as: 'text', headers: { 'User-Agent': UA }, timeoutSec: 20 });
+      var pb = page.body || '';
+      var mp4s = (pb.match(/https?:\\?\/\\?\/[^"'\s\\]+\.mp4[^"'\s\\]*/g) || []);
+      var m3u8 = (pb.match(/https?:\\?\/\\?\/[^"'\s\\]+\.m3u8[^"'\s\\]*/g) || []);
+      var list = mp4s.concat(m3u8).map(function (x) { return x.replace(/\\\//g, '/').replace(/&amp;/g, '&'); })
+        .filter(function (x, i, a) { return a.indexOf(x) === i; });
+      if (!list.length) { fail('UNSUPPORTED', '这个视频页没找到直链（可能需要登录）'); return; }
+      var t0 = ((pb.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '微博视频').replace(/\s+/g, ' ').trim();
+      finish({
+        ok: true,
+        title: t0,
+        meta: { platform: 'weibo', title: t0, author: '', authorId: '', timestamp: 0, quality: 'hd' },
+        media: list.map(function (x, i) {
+          return {
+            url: x, kind: 'video', isHls: /\.m3u8/.test(x), quality: /\.m3u8/.test(x) ? 'hls' : 'mp4',
+            index: i + 1, total: list.length, headers: IMG_REF
+          };
+        }),
+        folder: t0,
+        notice: '视频页兜底：直链是从页面里捞的，若失效请重试或换登录态'
+      });
+      return;
+    }
+
+    /* ③ 取 status JSON */
+    var idm = /(?:status|detail)\/([A-Za-z0-9]+)/.exec(target) ||
+      /weibo\.(?:com|cn)\/\d+\/([A-Za-z0-9]+)/.exec(target);
+    if (!idm) { fail('PARSE_FAILED', '识别不出微博 ID（支持 status / detail / tv / 视频页链接）'); return; }
+    var id = idm[1];
+
+    var res = await mustard.request({
+      url: 'https://m.weibo.cn/statuses/show?id=' + id,
+      as: 'text',
+      timeoutSec: 20,
+      headers: {
+        'Referer': 'https://m.weibo.cn/',
+        'X-Requested-With': 'XMLHttpRequest',
+        'MWeibo-Pwa': '1',
+        'Accept': 'application/json, text/plain, */*',
+        'User-Agent': UA
+      }
+    });
+    if (res.status === 403 || res.status === 418 || res.status === 429) {
+      fail('BLOCKED', '微博风控拦截（HTTP ' + res.status + '），稍后再试'); return;
+    }
+    if (res.status === 404) { fail('REMOVED', '这条微博不存在或已删除'); return; }
+
+    var body;
+    try { body = JSON.parse(res.body); }
+    catch (e) { fail('BLOCKED', '返回的不是 JSON（多半被风控页拦截）'); return; }
+
+    var d = body && body.data;
+    if (!d || typeof d !== 'object') {
+      fail('LOGIN_REQUIRED', '接口没给数据（errno ' + ((body && body.errno) || '?') + '）：多半需要登录或微博受限');
+      return;
+    }
+
+    /* ④ 转发且外层无媒体时取原博 */
+    var includeRetweet = (await setting('includeRetweet', 'true')) !== 'false';
+    var usedRetweet = false;
+    var hasMedia = (d.pics && d.pics.length) || (d.page_info && d.page_info.media_info);
+    if (!hasMedia && includeRetweet && d.retweeted_status) { d = d.retweeted_status; usedRetweet = true; }
+
+    var text = (d.text || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    var title = text.length > 60 ? text.slice(0, 60) : text;
+    if (!title) title = '微博 ' + id;
+    var user = d.user || {};
+    var media = [];
+
+    /* ⑤ 图片 */
+    var pics = d.pics || [];
+    var maxSpecOn = (await setting('maxSpec', 'true')) !== 'false';
+    var specInfo = null;
+    if (pics.length) {
+      var firstBase = (pics[0].large && pics[0].large.url) || pics[0].url || '';
+      specInfo = await decideSpec(firstBase, maxSpecOn);
+    }
+    for (var i = 0; i < pics.length; i++) {
+      var p = pics[i];
+      var base = (p.large && p.large.url) || p.url || '';
+      if (!base) continue;
+      var url = specInfo && specInfo.spec ? specUrl(base, specInfo.spec) : base;
+      var item = {
+        url: url,
+        kind: 'image',
+        quality: specInfo ? specInfo.quality : 'unknown',
+        index: i + 1,
+        total: pics.length,
+        headers: IMG_REF
+      };
+      // 实况照片：videoSrc 是配套短视频
+      if (p.videoSrc) item.motionUrl = p.videoSrc;
+      media.push(item);
+    }
+
+    /* ⑥ 视频 */
+    var pi = d.page_info || {};
+    var mi = pi.media_info || {};
+    var vurl = mi.stream_url_hd || mi.stream_url || '';
+    var isHd = !!mi.stream_url_hd;
+    if (!vurl && pi.urls) {
+      vurl = pi.urls.mp4_720p || pi.urls.mp4_hd || pi.urls.mp4_ld || '';
+      isHd = !!pi.urls.mp4_720p;
+    }
+    if (vurl) {
+      var poster = '';
+      if (d.page_pic) poster = d.page_pic.url || (d.page_pic.pid ? 'https://wx1.sinaimg.cn/large/' + d.page_pic.pid + '.jpg' : '');
+      media.push({
+        url: vurl,
+        kind: 'video',
+        quality: isHd ? 'hd' : 'sd',
+        thumbnail: poster,
+        isHls: /\.m3u8/.test(vurl),
+        headers: IMG_REF
+      });
+    }
+
+    if (!media.length) { fail('UNSUPPORTED', '这条微博没有可下载的图片或视频'); return; }
+
+    var total = media.length;
+    media.forEach(function (x, i) { x.index = i + 1; x.total = total; });
+
+    var ts = 0;
+    if (d.created_at) {
+      var t = Date.parse(d.created_at);
+      if (!isNaN(t)) ts = Math.floor(t / 1000);
+    }
+
+    /* ⑦ 降级说明 */
+    var notices = [];
+    if (usedRetweet) notices.push('外层微博没有媒体，已取转发的原博内容');
+    if (!maxSpecOn) notices.push('已关闭「探测最大规格」，用的是接口给的 large');
+    if (specInfo && specInfo.degraded) {
+      notices.push(specInfo.unknown
+        ? '图床档位没探成功（HEAD 不可用？），按接口档位 ' + specInfo.quality + ' 取'
+        : '图床只探到 ' + specInfo.quality + '，没取到 orj1080 原图');
+    }
+    if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');
+    if (media.some(function (x) { return x.kind === 'video'; }) && !isHd) notices.push('视频只有标清直链（接口没给 hd）');
+
+    finish({
+      ok: true,
+      title: title,
+      meta: {
+        platform: 'weibo',
+        title: title,
+        author: user.screen_name || '',
+        authorId: String(user.id || ''),
+        timestamp: ts,
+        quality: (media[0] && media[0].quality) || ''
+      },
+      media: media,
+      folder: title,
+      notice: notices.join('；') || '已取到接口给的最高档'
+    });
+  } catch (e) {
+    fail('PARSE_FAILED', String((e && e.message) || e));
+  }
+})();
+</script>
+</body>
+</html>

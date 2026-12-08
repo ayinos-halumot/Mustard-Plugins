@@ -1,0 +1,30 @@
+{
+  "id": "xiaohongshu",
+  "name": "小红书",
+  "version": 2,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "小红书：笔记图集取去水印原图、视频按 h265→h264 取最高码率、支持实况照片",
+  "author": "Mustard",
+  "match": [
+    "^https?://(www\\.)?xiaohongshu\\.com/",
+    "^https?://xhslink\\.com/"
+  ],
+  "permissions": [
+    "request:*.xiaohongshu.com",
+    "request:*.xhslink.com",
+    "request:*.xhscdn.com",
+    "session",
+    "login",
+    "download"
+  ],
+  "timeoutSec": 50,
+  "login": {
+    "url": "https://www.xiaohongshu.com/login",
+    "domains": ["xiaohongshu.com", "www.xiaohongshu.com", "edith.xiaohongshu.com"],
+    "cookieDomains": ["xhscdn.com", "xiaohongshu.com"],
+    "ua": "desktop"
+  },
+  "settings": []
+}

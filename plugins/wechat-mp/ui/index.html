@@ -1,0 +1,255 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>微信公众号</title></head>
+<body>
+<script>
+/**
+ * 公众号文章插件（Mustard 插件规范 spec 1.0）
+ *
+ * 能拿：正文图片（data-src 的 /0 原图规格）、图片消息型文章的 cdn_url、封面、内嵌 mpvideo
+ * 拿不到：视频号/小程序卡片、需在微信内打开的受限文章、已删除文章
+ * 降级：拿不到 data-src 时退回 img src（多为压缩图，notice 里说明）
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return N.session(); } catch (e) { return ''; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      device: function (a) { try { return JSON.parse(N.device(JSON.stringify(a || {}))); } catch (e) { return {}; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    payload.notice = payload.notice || '';
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
+  }
+  async function setting(key, def) {
+    try {
+      var v = await mustard.setting(key);
+      if (v && typeof v === 'object' && 'value' in v) v = v.value;
+      if (v === undefined || v === null || v === '') return def;
+      return String(v);
+    } catch (e) { return def; }
+  }
+  /** 取 <meta property="…" content="…"> 的 content（属性顺序不固定，按标签整体找） */
+  function metaContent(html, prop) {
+    var re = /<meta\b[^>]*>/gi, m;
+    while ((m = re.exec(html))) {
+      var tag = m[0];
+      if (tag.indexOf('property="' + prop + '"') < 0 && tag.indexOf("property='" + prop + "'") < 0) continue;
+      var c = /\bcontent\s*=\s*["']([^"']*)["']/i.exec(tag);
+      if (c) return c[1];
+    }
+    return '';
+  }
+
+  var UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
+  var REF = 'https://mp.weixin.qq.com/';
+
+  /**
+   * 公众号图片规格：路径里那段纯数字（640/750/1080/300/200）是服务端缩放档位，
+   * 换成 /0 才是原图。query（wx_fmt 等）必须原样保留，否则 404。
+   */
+  var SPEC_SEG = /\/(640|750|1080|300|200)(?=\/|$)/;
+  function originalImage(u) {
+    if (!u) return '';
+    var base = u.split('#')[0];
+    var q = '';
+    var qi = base.indexOf('?');
+    if (qi >= 0) { q = base.slice(qi); base = base.slice(0, qi); }
+    base = base.replace(SPEC_SEG, '/0');
+    return base + q;
+  }
+
+  var target = arg('url');
+  if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  try {
+    var res = await mustard.request({
+      url: target,
+      as: 'text',
+      headers: { 'Referer': REF, 'Accept-Language': 'zh-CN,zh;q=0.9', 'User-Agent': UA },
+      timeoutSec: 25
+    });
+    var status = res.status || 0;
+    if (status === 404) { fail('REMOVED', '文章不存在或已删除'); return; }
+    if (status === 403 || status === 401) { fail('BLOCKED', '访问被拒绝（HTTP ' + status + '），换网络或稍后再试'); return; }
+    if (status >= 500) { fail('HTTP_5XX', '微信服务异常（HTTP ' + status + '）'); return; }
+    if (status && (status < 200 || status >= 400)) { fail('PARSE_FAILED', '文章打不开（HTTP ' + status + '）'); return; }
+
+    var html = res.body || '';
+    // 风控/验证页：只在页面很短且含拦截文案时判定，避免误伤正常长文
+    if (html.length < 3000 && /环境异常|请在微信客户端打开|去验证|访问过于频繁/.test(html)) {
+      fail('BLOCKED', '被微信风控拦截，请稍后重试或换网络');
+      return;
+    }
+    if (!html || html.length < 200) { fail('PARSE_FAILED', '返回内容为空'); return; }
+
+    /* ───────── 元信息 ───────── */
+    var title = metaContent(html, 'og:title') ||
+      (html.match(/id="activity-name"[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] ||
+      (html.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '公众号文章';
+    title = title.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+
+    var author = (html.match(/var\s+nickname\s*=\s*"([^"]*)"/) || [])[1] ||
+      (html.match(/id="js_name"[^>]*>([\s\S]*?)</i) || [])[1] || '';
+    author = author.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+
+    var ctRaw = (html.match(/var\s+ct\s*=\s*"?(\d{10})/) || [])[1] || '';
+    var cover = metaContent(html, 'og:image');
+
+    /* ───────── 图片收集 ───────── */
+    var media = [];
+    var seen = {};
+    var upgradedCount = 0;   // 原本是 /640 之类档位，被改成 /0 的
+    var noSpecCount = 0;     // 路径里没有档位段，无法判断是否原图
+
+    function pushImage(u, extra) {
+      if (!u) return null;
+      var clean = originalImage(u);
+      if (!/qpic\.cn|gtimg\.cn/i.test(clean)) return null;
+      if (seen[clean]) return null;
+      seen[clean] = 1;
+      var hasSpec = SPEC_SEG.test(u.split('?')[0]);
+      var already0 = /\/0(?=\/|$|\?)/.test(u.split('?')[0]);
+      if (hasSpec) upgradedCount++; else if (!already0) noSpecCount++;
+      var item = {
+        url: clean,
+        kind: 'image',
+        quality: (hasSpec || already0) ? '原图' : '默认规格',
+        headers: { 'Referer': REF, 'User-Agent': UA }
+      };
+      if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) item[k] = extra[k];
+      media.push(item);
+      return item;
+    }
+
+    // ① 普通图文：正文区域里的 img（data-src / data-original 才是真图，src 常是占位图）
+    var body = html;
+    var cStart = html.indexOf('id="js_content"');
+    if (cStart > 0) body = html.slice(cStart);
+    var re = /<img[^>]+(?:data-src|data-original)="([^"]+)"/gi, m;
+    while ((m = re.exec(body))) pushImage(m[1], null);
+
+    var usedSrcFallback = false;
+    if (!media.length) {
+      var re2 = /<img[^>]+src="([^"]+)"/gi;
+      while ((m = re2.exec(body))) {
+        if (pushImage(m[1], null)) usedSrcFallback = true;
+      }
+    }
+
+    // ② 图片消息型文章：正文里没有 img，图片在 JSON 里（cdn_url 是主图，watermark_info 是水印版要排除）
+    var picList = html.match(/"picture_page_info_list"\s*:\s*(\[[\s\S]*?\])\s*,\s*"/);
+    if (picList) {
+      try {
+        var arr = JSON.parse(picList[1]);
+        arr.forEach(function (it) {
+          if (!it) return;
+          var cdn = it.cdn_url || '';
+          var pushed = cdn ? pushImage(cdn, null) : null;
+          if (pushed && it.live_photo) pushed.motionUrl = it.live_photo;
+        });
+      } catch (e) { /* 结构变了就跳过，继续用 ① 的结果 */ }
+    }
+
+    // ③ 封面（默认放最前，便于单独取）
+    var includeCover = (await setting('includeCover', 'true')) !== 'false';
+    var coverPushed = false;
+    if (includeCover && cover) {
+      var first = pushImage(cover, null);
+      if (first) {
+        // 提到最前，保持“封面是第 1 张”的直觉
+        media.pop();
+        media.unshift(first);
+        coverPushed = true;
+      }
+    }
+
+    // ④ 内嵌视频：HTML 里可能是转义形态（https:\/\/），先归一化再匹配
+    var normalized = html.replace(/\\\\\//g, '/').replace(/\\\//g, '/');
+    var vids = normalized.match(/https?:\/\/mpvideo\.qpic\.cn\/[^"'\s<>]+/g) || [];
+    vids = vids.filter(function (x, i) { return vids.indexOf(x) === i; });
+    vids.forEach(function (x) {
+      var clean = x.replace(/\\x26/g, '&').replace(/&amp;/g, '&');
+      if (seen[clean]) return;
+      seen[clean] = 1;
+      media.push({
+        url: clean,
+        kind: 'video',
+        quality: 'origin',
+        thumbnail: cover || '',
+        headers: { 'Referer': REF, 'User-Agent': UA }
+      });
+    });
+
+    if (!media.length) {
+      fail('UNSUPPORTED', '文章里没有可下载的图片或视频（可能是纯文字，或需在微信客户端内打开）');
+      return;
+    }
+
+    var total = media.length;
+    media.forEach(function (it, i) { it.index = i + 1; it.total = total; });
+
+    /* ───────── 降级说明 ───────── */
+    var notices = [];
+    if (upgradedCount) notices.push(upgradedCount + ' 张图已从缩放档位换成 /0 原图');
+    if (noSpecCount) notices.push(noSpecCount + ' 张图路径里没有档位段，按原地址取（通常已是原图）');
+    if (usedSrcFallback) notices.push('正文里没有 data-src，退回 img src（可能是压缩图）');
+    if (coverPushed) notices.push('封面图已排在第 1 张');
+    if (vids.length) notices.push('内嵌视频直链是从页面里捞的，若失效需在微信内打开原文');
+    if (!media.some(function (it) { return it.kind === 'video'; })) notices.push('视频号/小程序卡片无法解析，只取图文');
+
+    finish({
+      ok: true,
+      title: title,
+      meta: {
+        platform: 'wechat',
+        title: title,
+        author: author,
+        authorId: '',
+        timestamp: ctRaw ? parseInt(ctRaw, 10) : 0,
+        quality: noSpecCount ? '原图（部分按原地址取）' : '原图'
+      },
+      media: media,
+      folder: title,
+      notice: notices.join('；')
+    });
+  } catch (e) {
+    fail('PARSE_FAILED', String((e && e.message) || e));
+  }
+})();
+</script>
+</body>
+</html>

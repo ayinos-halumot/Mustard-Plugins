@@ -1,0 +1,28 @@
+{
+  "id": "wechat-mp",
+  "name": "微信公众号",
+  "version": 2,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "公众号文章：正文图片取 /0 原图规格，兼容图片消息型文章与内嵌 mpvideo",
+  "author": "Mustard",
+  "match": [
+    "^https?://mp\\.weixin\\.qq\\.com/s/"
+  ],
+  "permissions": [
+    "request:*.weixin.qq.com",
+    "request:*.qpic.cn",
+    "request:*.gtimg.cn",
+    "download"
+  ],
+  "timeoutSec": 40,
+  "settings": [
+    {
+      "key": "includeCover",
+      "label": "同时保存封面图",
+      "type": "switch",
+      "default": "true"
+    }
+  ]
+}

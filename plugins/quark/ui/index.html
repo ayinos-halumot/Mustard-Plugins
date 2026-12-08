@@ -1,0 +1,326 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>夸克网盘插件</title>
+<script>
+/**
+ * 宿主 facade 垫片。
+ *
+ * 宿主（Mustard/PluginRuntime.kt）只往 WebView 挂了 `window.mustardNative.*`，参数与返回值都是 JSON 字符串；
+ * 插件规范文档写的是 `mustard.request({...})` / `mustard.finish({...})`（对象入、对象出）。
+ * 两者之间的这层转换原来没人做，这里补上：同步返回，因而 `await` 也是对的。
+ * 若宿主以后自己注入了 facade（返回 Promise），这段会因为 `window.mustard` 已存在而整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 夸克网盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>                → { ok, drive:'quark', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<文件id>  → { ok, url, headers }
+ *
+ * 接口（与 YunX QuarkApi.kt 对齐，端点见 QuarkConstants.kt）：
+ *   1) POST https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc
+ *      body: { pwd_id:<短码>, passcode:<提取码或空>, support_visit_limit_private_share:true }  → data.stoken / data.title / data.first_fid
+ *   2) GET  https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail?pr=ucpro&fr=pc
+ *      ?pwd_id=<短码>&stoken=<stoken>&pdir_fid=<父目录fid>&ver=2&force=0&_page=<页>&_size=<条数>
+ *      &fetch_relate_conversation=0&_fetch_total=1&_sort=file_type:asc,file_name:asc         → data.list[] / data.count
+ *      （必须带 Origin / Referer，否则可能 400；字段是 file_name / size / dir / share_fid_token）
+ *   3) POST https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc&sys=win32&ve=3.23.2
+ *      body: { fids:[fid], fids_token:[share_fid_token], pwd_id, stoken, speedup_session:'', token:'' }
+ *      → data[0].download_url（免转存取链，要求账号 Cookie；游客态要 __pugs，桥拿不到 Set-Cookie，故不支持）
+ *
+ * 登录态：session.cookie（需含 __pus / __puus）。宿主 request 会自动带 Cookie，这里仍显式拼进请求头，
+ * 并把同一份 Cookie 交给下载内核（夸克 CDN 缺 Cookie 会 412）。
+ */
+(async function () {
+  var API_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch';
+  var URL_TOKEN = 'https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc';
+  var URL_DETAIL = 'https://drive-pc.quark.cn/1/clouddrive/share/sharepage/detail?pr=ucpro&fr=pc';
+  var URL_DOWNLOAD = 'https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc&sys=win32&ve=3.23.2';
+  var MAX_PAGES = 10;
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var share = q.get('url') || '';
+  var fidArg = q.get('fid') || '';
+  var pdirArg = q.get('pdir') || '0';
+
+  if (!share) return fail('BAD_ARGS', '缺少 url（分享链接）');
+  var shareId = shareIdOf(share);
+  if (!shareId) return fail('BAD_ARGS', '不是夸克分享链接，取不到 /s/<短码>：' + share);
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+  try {
+    var session = await getSession();
+    var cookie = cookieOf(session);
+    var passcode = passcodeOf(share, q);
+
+    if (action === 'list') {
+      var token = await shareToken(shareId, passcode, cookie);
+      var all = await shareDetailAll(shareId, token.stoken, cookie, '0');
+      done({
+        ok: true,
+        drive: 'quark',
+        shareId: shareId,
+        title: token.title || all.title || '',
+        files: all.files.map(function (f) {
+          return { fid: f.fid, name: f.name, size: f.size, isDir: f.isDir };
+        })
+      });
+      return;
+    }
+
+    // ---- direct ----
+    if (!hasLoginCookie(cookie)) {
+      return fail('NEED_LOGIN', '夸克未登录或 Cookie 缺 __pus/__puus：请先在宿主里登录夸克账号');
+    }
+    var token2 = await shareToken(shareId, passcode, cookie);
+    var detail = await shareDetail(shareId, token2.stoken, cookie, pdirArg, 1, 100);
+    var target = null;
+    for (var i = 0; i < detail.files.length; i++) {
+      if (detail.files[i].fid === fidArg) { target = detail.files[i]; break; }
+    }
+    if (!target) {
+      // 文件在子目录里时列表页不含它，用 fid 直查一次（share_fid_token 由详情接口给出）
+      return fail('NO_LINK', '分享里找不到 fid=' + fidArg + '（目录需要先用 ?pdir=<父目录fid> 定位）');
+    }
+    if (target.isDir) return fail('NO_LINK', '这是文件夹，不是文件：' + target.name);
+
+    var link = await downloadLink(shareId, token2.stoken, cookie, target.fid, target.fidToken);
+    var headers = { 'User-Agent': API_UA, 'Referer': 'https://pan.quark.cn/' };
+    if (cookie) headers['Cookie'] = cookie;
+    done({ ok: true, drive: 'quark', url: link.url, filename: link.filename, size: link.size, headers: headers });
+  } catch (e) {
+    if (finished) return;
+    var code = (e && e.code) || 'NO_LINK';
+    fail(code, (e && e.message) || '夸克解析失败');
+  }
+
+  // ------------------------------------------------------------------ 工具
+
+  function shareIdOf(link) {
+    var m = String(link).match(/\/s\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : '';
+  }
+
+  /** 提取码：优先 host 传的 ?pwd= / ?passcode=，其次分享链接自带的 pwd/passcode/密码 */
+  function passcodeOf(link, params) {
+    var v = params.get('pwd') || params.get('passcode') || '';
+    if (v) return v.replace(/[^A-Za-z0-9]/g, '');
+    try {
+      var u = new URL(link);
+      v = u.searchParams.get('pwd') || u.searchParams.get('passcode') || '';
+      if (v) return v.replace(/[^A-Za-z0-9]/g, '');
+      var hashPwd = String(u.hash || '').replace(/^#/, '');
+      if (/^[A-Za-z0-9]{4,8}$/.test(hashPwd)) return hashPwd;
+    } catch (e) { /* ignore */ }
+    var m = String(link).match(/[?&#](?:pwd|passcode|password)=([A-Za-z0-9]{4,8})/);
+    return m ? m[1] : '';
+  }
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  /** session 里取 Cookie：约定 session.cookie；兼容 cookie 对象 / __pus 等散字段 */
+  function cookieOf(session) {
+    if (!session) return '';
+    var raw = session.cookie || session.cookies || session.Cookie || '';
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object') {
+      return Object.keys(raw).map(function (k) { return k + '=' + raw[k]; }).join('; ');
+    }
+    var keys = Object.keys(session).filter(function (k) { return /^(__pus|__puus|__puus_expire|__uid|__kp|_UP|_uid)$/.test(k); });
+    if (keys.length) return keys.map(function (k) { return k + '=' + session[k]; }).join('; ');
+    return '';
+  }
+
+  function hasLoginCookie(cookie) {
+    return /(^|;\s*)__pus=/.test(cookie) && /(^|;\s*)__puus=/.test(cookie);
+  }
+
+  function headers(cookie, json) {
+    var h = {
+      'User-Agent': API_UA,
+      'Origin': 'https://pan.quark.cn',
+      'Referer': 'https://pan.quark.cn/',
+      'Accept': 'application/json, text/plain, */*'
+    };
+    if (json) h['Content-Type'] = 'application/json';
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'NO_LINK', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'NO_LINK', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(text) {
+    if (text && typeof text === 'object') return text;
+    try { return JSON.parse(text || ''); } catch (e) { return null; }
+  }
+
+  /** 夸克错误码 → 统一错误码（31001 = 未登录/登录态失效） */
+  function mapError(json, status) {
+    var code = json ? json.code : null;
+    var msg = (json && (json.message || json.error)) || ('HTTP ' + status);
+    if (code === 31001 || code === '31001' || /登录|login|unauthentic|未授权/i.test(String(msg))) {
+      return { code: 'NEED_LOGIN', message: '夸克登录态失效：' + msg };
+    }
+    if (code === 41004 || code === 41010 || /提取码|密码|passcode/i.test(String(msg))) {
+      return { code: 'NO_LINK', message: '夸克分享需要提取码或提取码不对：' + msg };
+    }
+    return { code: 'NO_LINK', message: String(msg) };
+  }
+
+  async function shareToken(shareId, passcode, cookie) {
+    var res = await rq({
+      url: URL_TOKEN,
+      method: 'POST',
+      headers: headers(cookie, true),
+      body: JSON.stringify({
+        pwd_id: shareId,
+        passcode: passcode || '',
+        support_visit_limit_private_share: true
+      }),
+      as: 'text',
+      timeoutSec: 20
+    });
+    var json = parseJson(res.body);
+    if (!json) throw { code: 'NO_LINK', message: '夸克 token 接口返回非 JSON（HTTP ' + res.status + '），可能触发风控或分享已失效' };
+    var data = json.data || {};
+    if (data.stoken) return { stoken: data.stoken, title: data.title || '', firstFid: data.first_fid || '' };
+    throw mapError(json, res.status);
+  }
+
+  async function shareDetail(shareId, stoken, cookie, pdirFid, page, size) {
+    var url = URL_DETAIL +
+      '&pwd_id=' + encodeURIComponent(shareId) +
+      '&stoken=' + encodeURIComponent(stoken) +
+      '&pdir_fid=' + encodeURIComponent(pdirFid || '0') +
+      '&ver=2&force=0' +
+      '&_page=' + (page || 1) +
+      '&_size=' + (size || 100) +
+      '&_fetch_banner=0&_fetch_share=0&fetch_relate_conversation=0&_fetch_total=1' +
+      '&_sort=file_type:asc,file_name:asc';
+    var res = await rq({ url: url, headers: headers(cookie, false), as: 'text', timeoutSec: 20 });
+    var json = parseJson(res.body);
+    if (!json) throw { code: 'NO_LINK', message: '夸克列表接口返回非 JSON（HTTP ' + res.status + '）' };
+    var data = json.data || {};
+    if (!data.list && (json.code || json.status)) throw mapError(json, res.status);
+    var list = data.list || [];
+    var files = [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i] || {};
+      files.push({
+        fid: it.fid || '',
+        name: it.file_name || it.fname || '',
+        size: Number(it.size || it.fsize || 0),
+        isDir: it.dir === true || it.isdir === 1,
+        fidToken: it.share_fid_token || it.fid_token || ''
+      });
+    }
+    return { files: files, title: data.title || '', count: Number(data.count || files.length) };
+  }
+
+  async function shareDetailAll(shareId, stoken, cookie, pdirFid) {
+    var out = [];
+    var title = '';
+    for (var page = 1; page <= MAX_PAGES; page++) {
+      var r = await shareDetail(shareId, stoken, cookie, pdirFid, page, 100);
+      out = out.concat(r.files);
+      if (r.title) title = r.title;
+      if (!r.count || out.length >= r.count || !r.files.length) break;
+    }
+    return { files: out, title: title };
+  }
+
+  async function downloadLink(shareId, stoken, cookie, fid, fidToken) {
+    var res = await rq({
+      url: URL_DOWNLOAD,
+      method: 'POST',
+      headers: headers(cookie, true),
+      body: JSON.stringify({
+        fids: [fid],
+        fids_token: [fidToken || ''],
+        pwd_id: shareId,
+        stoken: stoken,
+        speedup_session: '',
+        token: ''
+      }),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res.body);
+    if (!json) throw { code: 'NO_LINK', message: '夸克取链接口返回非 JSON（HTTP ' + res.status + '），可能触发风控' };
+    if (json.status !== 200 && json.code !== 0) throw mapError(json, res.status);
+    var item = (json.data && json.data[0]) || null;
+    if (!item || !item.download_url) throw { code: 'NO_LINK', message: '夸克没有返回 download_url（分享失效、风控，或该文件需要转存）' };
+    return {
+      url: item.download_url,
+      filename: item.file_name || item.filename || '',
+      size: Number(item.size || 0)
+    };
+  }
+})();
+</script>

@@ -1,0 +1,278 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>小红书</title></head>
+<body>
+<script>
+/**
+ * 小红书插件（Mustard 插件规范 spec 1.0）
+ *
+ * 链路：笔记页 HTML（服务端已渲染 window.__INITIAL_STATE__）→ 抠笔记 JSON
+ *      → 图集 sns-img-bd 去水印原图 / 视频 stream 取 h265→h264→av1 最高码率 / 实况照片
+ *
+ * 关键约束：小红书只认移动 UA（桌面 UA 会被判「不支持的环境」）；
+ *          URL 上的 xsec_token 必须保留，否则会跳登录。
+ * 拿不到：需要登录才可见的笔记（此时页面里没有 note detail），登录后重试即可。
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return N.session(); } catch (e) { return ''; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      device: function (a) { try { return JSON.parse(N.device(JSON.stringify(a || {}))); } catch (e) { return {}; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    payload.notice = payload.notice || '';
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
+  }
+
+  // ★ 小红书只认移动 UA
+  var UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
+  var HDR = { 'Referer': 'https://www.xiaohongshu.com/', 'User-Agent': UA };
+
+  /* ───────────── 从 HTML 里抠 __INITIAL_STATE__ ───────────── */
+
+  /** 括号配对扫描（服务端会塞裸 undefined，不能直接 JSON.parse） */
+  function extractState(html) {
+    var at = html.indexOf('window.__INITIAL_STATE__');
+    if (at < 0) at = html.indexOf('__INITIAL_STATE__');
+    if (at < 0) return null;
+    var eq = html.indexOf('{', at);
+    if (eq < 0) return null;
+
+    var depth = 0, inStr = false, esc = false, end = -1;
+    for (var j = eq; j < html.length; j++) {
+      var c = html.charAt(j);
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth === 0) { end = j + 1; break; } }
+    }
+    if (end < 0) return null;
+
+    var raw = html.slice(eq, end)
+      .replace(/:\s*undefined\b/g, ':null')
+      .replace(/\[\s*undefined\b/g, '[null')
+      .replace(/,\s*undefined\b/g, ',null');
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+
+  function findNote(state, noteId) {
+    if (!state || typeof state !== 'object') return null;
+    var note = state.note;
+    var map = (note && (note.noteDetailMap || note.detailMap)) || null;
+    if (map && typeof map === 'object') {
+      if (noteId && map[noteId] && map[noteId].note) return map[noteId].note;
+      for (var k in map) {
+        if (Object.prototype.hasOwnProperty.call(map, k) && map[k] && map[k].note) return map[k].note;
+      }
+      // 有的版本把 note 直接放在 map[id] 上
+      if (noteId && map[noteId] && map[noteId].title !== undefined) return map[noteId];
+      for (var k2 in map) {
+        if (Object.prototype.hasOwnProperty.call(map, k2) && map[k2] && map[k2].imageList) return map[k2];
+      }
+    }
+    // 新版结构：noteData.data.noteData
+    var nd = state.noteData && state.noteData.data && (state.noteData.data.noteData || state.noteData.data);
+    if (nd && (nd.imageList || nd.video || nd.title !== undefined)) return nd;
+    return null;
+  }
+
+  /* ───────────── 去水印原图 ───────────── */
+
+  /** 图片 ID = 路径最后一段（去掉 ! 与 query）；原图走 sns-img-bd 域名 */
+  function imageIdOf(u) {
+    var path = String(u || '').split('?')[0].split('#')[0];
+    var seg = path.substring(path.lastIndexOf('/') + 1).split('!')[0];
+    return /^[0-9a-zA-Z]{20,}$/.test(seg) ? seg : '';
+  }
+
+  async function headOk(u) {
+    try {
+      var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: HDR, timeoutSec: 8 });
+      var s = r.status || 0;
+      if (!s) return null;
+      return s >= 200 && s < 400;
+    } catch (e) { return null; }
+  }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url');
+  if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  try {
+    /* ① 取页面：短链会被宿主自动跟随 302，落到笔记页，body 就是笔记页 HTML */
+    var page = await mustard.request({ url: target, as: 'text', headers: HDR, timeoutSec: 25 });
+    var html = page.body || '';
+    var status = page.status || 0;
+
+    if (status === 404) { fail('REMOVED', '笔记不存在或已删除'); return; }
+    if (status === 403 || status === 461) { fail('BLOCKED', '小红书风控（HTTP ' + status + '），换网络或登录后再试'); return; }
+    if (status >= 500) { fail('HTTP_5XX', '小红书服务异常（HTTP ' + status + '）'); return; }
+
+    /* ② 笔记 ID：URL 里没有就从页面内容里认 */
+    var noteId = '';
+    var m = /(?:explore|discovery\/item)\/([0-9a-zA-Z]+)/.exec(target);
+    if (m) noteId = m[1];
+    if (!noteId) {
+      var nm = /"noteId"\s*:\s*"([0-9a-zA-Z]+)"/.exec(html) ||
+        /\/explore\/([0-9a-f]{20,})/.exec(html);
+      if (nm) noteId = nm[1];
+    }
+
+    /* ③ 抠笔记 JSON */
+    var state = extractState(html);
+    var note = findNote(state, noteId);
+    if (!note) {
+      var loginWall = /登录后查看|请登录|立即登录|扫码登录/.test(html.slice(0, 20000));
+      if (loginWall || /login/.test(target)) {
+        fail('LOGIN_REQUIRED', '需要登录：在插件页登录小红书后重试（页面里没给笔记数据）');
+      } else {
+        fail('LOGIN_REQUIRED', '页面里没找到笔记数据（多半需要登录，或笔记仅作者可见）');
+      }
+      return;
+    }
+
+    var title = String(note.title || note.desc || ('小红书 ' + (noteId || ''))).replace(/\s+/g, ' ').trim();
+    if (title.length > 60) title = title.slice(0, 60);
+    var author = (note.user && note.user.nickname) || '';
+    var authorId = String((note.user && note.user.userId) || '');
+    var time = note.time || 0;
+
+    /* ④ 图集 */
+    var images = note.imageList || [];
+    var media = [];
+    var origOk = null;   // 原图域名是否可用（探一次，整批沿用）
+    var degradedCount = 0;
+
+    for (var i = 0; i < images.length; i++) {
+      var im = images[i] || {};
+      var u = im.urlDefault || im.urlPre || (im.infoList && im.infoList[0] && im.infoList[0].url) || '';
+      if (!u) continue;
+
+      var url = u, quality = 'default';
+      var id = imageIdOf(u);
+      if (id) {
+        if (origOk === null) {
+          var cand = 'https://sns-img-bd.xhscdn.com/' + id;
+          var chk = await headOk(cand);
+          origOk = chk === true;
+        }
+        if (origOk) { url = 'https://sns-img-bd.xhscdn.com/' + id; quality = '原图'; }
+      }
+      if (quality !== '原图') degradedCount++;
+
+      var item = { url: url, kind: 'image', quality: quality, index: i + 1, total: images.length, headers: HDR };
+
+      // 实况照片：livePhoto 配套的短视频
+      if (im.livePhoto && im.stream) {
+        var st = im.stream;
+        var k = (st.h264 && st.h264[0]) || (st.h265 && st.h265[0]) || (st.av1 && st.av1[0]);
+        if (k && k.masterUrl) item.motionUrl = k.masterUrl;
+      } else if (im.livePhoto && typeof im.livePhoto === 'string') {
+        item.motionUrl = im.livePhoto;
+      }
+      media.push(item);
+    }
+
+    /* ⑤ 视频：h265 → h264 → av1，取第一条 masterUrl */
+    var vid = note.video;
+    var videoQuality = '';
+    if (vid) {
+      var stream = (vid.media && vid.media.stream) || (vid.media && vid.media.video) || null;
+      if (stream) {
+        var order = ['h265', 'h264', 'av1'];
+        for (var s = 0; s < order.length; s++) {
+          var arr = stream[order[s]];
+          if (arr && arr[0] && (arr[0].masterUrl || (arr[0].backupUrls && arr[0].backupUrls[0]))) {
+            var vurl = arr[0].masterUrl || arr[0].backupUrls[0];
+            videoQuality = order[s].toUpperCase();
+            media.push({
+              url: vurl,
+              kind: 'video',
+              quality: videoQuality,
+              thumbnail: media.length ? media[0].url : '',
+              isHls: /\.m3u8/.test(vurl),
+              headers: HDR
+            });
+            break;
+          }
+        }
+      }
+    }
+
+    if (!media.length) { fail('UNSUPPORTED', '这条笔记没有可下载的图片或视频'); return; }
+
+    var total = media.length;
+    media.forEach(function (x, i) { x.index = i + 1; x.total = total; });
+
+    /* ⑥ 降级说明 */
+    var notices = [];
+    if (origOk === false) notices.push('去水印原图域名不可用，已退回笔记默认图（多为压缩图）');
+    if (origOk === null && images.length) notices.push('原图探测没成功（HEAD 不通），已退回默认图');
+    if (degradedCount && origOk !== true) notices.push(degradedCount + ' 张图是默认规格');
+    if (origOk === true) notices.push('图集已换取去水印原图');
+    if (videoQuality) notices.push('视频按 ' + videoQuality + ' 取第一条直链');
+    if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');
+    if (!videoQuality && !images.length) notices.push('没有图集也没有视频流');
+
+    finish({
+      ok: true,
+      title: title,
+      meta: {
+        platform: 'xhs',
+        title: title,
+        author: author,
+        authorId: authorId,
+        timestamp: time ? Math.floor(time / 1000) : 0,
+        quality: media[0] ? media[0].quality : ''
+      },
+      media: media,
+      folder: title,
+      notice: notices.join('；')
+    });
+  } catch (e) {
+    fail('PARSE_FAILED', String((e && e.message) || e));
+  }
+})();
+</script>
+</body>
+</html>

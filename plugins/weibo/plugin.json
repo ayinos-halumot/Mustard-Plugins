@@ -1,0 +1,41 @@
+{
+  "id": "weibo",
+  "name": "微博",
+  "version": 2,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "微博：九宫格图取最大可用规格、视频 media_info 直链、视频页兜底捞 mp4",
+  "author": "Mustard",
+  "match": [
+    "^https?://(m\\.|www\\.)?weibo\\.(com|cn)/",
+    "^https?://t\\.cn/",
+    "^https?://video\\.weibo\\.com/",
+    "^https?://h5\\.video\\.weibo\\.com/"
+  ],
+  "permissions": [
+    "request:*.weibo.cn",
+    "request:*.weibo.com",
+    "request:*.sinaimg.cn",
+    "request:*.weibovideo.com",
+    "request:*.sina.com.cn",
+    "request:*.weibocdn.com",
+    "request:*.t.cn",
+    "download"
+  ],
+  "timeoutSec": 45,
+  "settings": [
+    {
+      "key": "maxSpec",
+      "label": "探测最大规格原图（多一次请求，但更清晰）",
+      "type": "switch",
+      "default": "true"
+    },
+    {
+      "key": "includeRetweet",
+      "label": "转发微博取原博内容",
+      "type": "switch",
+      "default": "true"
+    }
+  ]
+}

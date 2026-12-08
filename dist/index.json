@@ -1,7 +1,18 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-08T15:07:18.003Z",
+  "generatedAt": "2026-12-08T16:22:13.143Z",
   "plugins": [
+    {
+      "id": "bilibili",
+      "name": "哔哩哔哩",
+      "version": 2,
+      "spec": "1.0",
+      "type": "media",
+      "minApp": "2.0.0",
+      "desc": "B 站视频：wbi 签名取 DASH 最高画质（qn=120 → 64 降级），分轨时附音频轨供宿主合轨",
+      "sha256": "ac6e9931684a4744a9a724f6f5dc06edbcd2da72bb11c543dd417f734d70d5ca",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/bilibili-v2.mustard"
+    },
     {
       "id": "example-drive",
       "name": "示例网盘",
@@ -23,6 +34,61 @@
       "desc": "最小可用媒体插件示例：抓一页 HTML，把图片交回宿主",
       "sha256": "ad4fad14d2e942b6974935a4b861accca56bfa90457814d49facf310ce0802a1",
       "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/example-media-v1.mustard"
+    },
+    {
+      "id": "quark",
+      "name": "夸克网盘",
+      "version": 1,
+      "spec": "1.0",
+      "type": "drive",
+      "minApp": "2.0.0",
+      "desc": "夸克网盘：分享链接列文件（sharepage/token + detail）与免转存取直链（file/download），登录态用宿主 session 里的 Cookie（__pus/__puus）",
+      "sha256": "c2de0081480a52f2aa8d89cbf32f58c215434662f81a208939662dce3a0c8aa9",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/quark-v1.mustard"
+    },
+    {
+      "id": "wechat-mp",
+      "name": "微信公众号",
+      "version": 2,
+      "spec": "1.0",
+      "type": "media",
+      "minApp": "2.0.0",
+      "desc": "公众号文章：正文图片取 /0 原图规格，兼容图片消息型文章与内嵌 mpvideo",
+      "sha256": "bcfa73cbe6fab64b4f6aab1b83de7fa85622021069c86e8bdabfc2b0672cb490",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/wechat-mp-v2.mustard"
+    },
+    {
+      "id": "weibo",
+      "name": "微博",
+      "version": 2,
+      "spec": "1.0",
+      "type": "media",
+      "minApp": "2.0.0",
+      "desc": "微博：九宫格图取最大可用规格、视频 media_info 直链、视频页兜底捞 mp4",
+      "sha256": "81bd42cc6b0ad1584b70e534b02c66c0d5816b7341361951be0edbaf63cba15b",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/weibo-v2.mustard"
+    },
+    {
+      "id": "xiaohongshu",
+      "name": "小红书",
+      "version": 2,
+      "spec": "1.0",
+      "type": "media",
+      "minApp": "2.0.0",
+      "desc": "小红书：笔记图集取去水印原图、视频按 h265→h264 取最高码率、支持实况照片",
+      "sha256": "3115c97069c650046609ee6f2def4a4c2bd3634f55bb3abf72e788f87e977593",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xiaohongshu-v2.mustard"
+    },
+    {
+      "id": "xunlei",
+      "name": "迅雷网盘",
+      "version": 1,
+      "spec": "1.0",
+      "type": "drive",
+      "minApp": "2.0.0",
+      "desc": "迅雷网盘：分享链接列文件（匿名可读）+ 转存到临时目录取直链；需要宿主提供 access_token 与 X-Device-Id，captcha 签名缺省时降级为 NEED_HOST_FP",
+      "sha256": "345c4e132a8afc042dba9aa943d6e433f7a5fd88386dc6051e877f1368583197",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xunlei-v1.mustard"
     }
   ]
 }

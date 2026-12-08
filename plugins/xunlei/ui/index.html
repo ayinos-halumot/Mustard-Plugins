@@ -1,0 +1,479 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>迅雷网盘插件</title>
+<script>
+/**
+ * 宿主 facade 垫片：宿主只挂了 `window.mustardNative.*`（JSON 字符串进、JSON 字符串出），
+ * 插件规范写的是 `mustard.request({...})` / `mustard.finish({...})`。这里做对象 ↔ 字符串转换，
+ * 同步返回所以 `await` 同样成立；宿主若自己注入过 facade 就整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 迅雷网盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>                → { ok, drive:'xunlei', shareId, title, files:[{fid,name,size,isDir}], passCodeToken }
+ *   ?action=direct&url=<分享链接>&fid=<文件id>  → { ok, url, headers }
+ *
+ * 接口（对齐 YunX 的 XunleiApi.kt / XunleiConstants.kt）：
+ *   1) GET  https://api-pan.xunlei.com/drive/v1/share?share_id=&pass_code=&limit=100&page_token=&thumbnail_size=SIZE_SMALL
+ *      头：User-Agent / X-Device-Id / X-Client-Version / Origin / Referer / Content-Type，登录时再加 Authorization: Bearer
+ *      返回 data.files[]（id / name / size / kind=drive#folder）、data.pass_code_token、data.share_status（PASS_CODE_NEED 等）
+ *      —— 该接口允许匿名：没有 access_token 时**不带** Authorization（带空 Bearer 会被判 unauthenticated）
+ *   2) GET  .../drive/v1/share/detail?share_id=&parent_id=&pass_code_token=&limit=&page_token=   （分享子目录）
+ *   3) GET  .../drive/v1/files?parent_id=&page_token=<空>&limit=100&filters=<urlencoded JSON>  （我的网盘，找临时目录）
+ *   4) POST .../drive/v1/files  {kind:'drive#folder', name, parent_id:'', space:''}              （建临时目录）
+ *   5) POST .../drive/v1/share/restore {share_id, pass_code_token, parent_id, ancestor_ids:[], file_ids:[fid], specify_parent_id:true}
+ *      —— 官方同步转存：data.params.trace_file_ids 是「分享 id → 网盘 id」的 JSON **字符串**
+ *   6) GET  .../drive/v1/files/<id>?_magic=2021&usage=PLAY&...  → data.links['application/octet-stream'].url（直链）
+ *   7) POST .../drive/v1/files:batchDelete {ids:[id], space:''}                                   （清理临时转存，失败不阻断）
+ *
+ * 依赖宿主的两个东西（插件内做不了）：
+ *   - X-Device-Id / 设备指纹：宿主 mustard.device({fields}) 目前只给 androidId/brand/model/sdk 等，
+ *     没有 XunleiDeviceFingerprint 的 deviceId / peerId / devicesign。插件依次取 session.device_id、
+ *     session.deviceId、device().androidId；全空就返回 NEED_HOST_FP。
+ *   - X-Captcha-Token：captcha_sign = client_id+client_version+package+device_id+ts 经 10 层加盐 md5，
+ *     盐在宿主常量里，插件不复现。session.captcha_token 有就用；没有就裸发，
+ *     服务端一旦回 captcha_invalid 就返回 NEED_HOST_FP（带上说明）。
+ */
+(async function () {
+  var PAN = 'https://api-pan.xunlei.com/drive/v1';
+  var WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+  var CLIENT_VERSION = '8.31.0.9726';
+  var TEMP_DIR = 'Mustard临时转存';
+  var MAX_PAGES = 10;
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var share = q.get('url') || '';
+  var fidArg = q.get('fid') || '';
+  var pdirArg = q.get('pdir') || '';
+
+  if (!share) return fail('BAD_ARGS', '缺少 url（分享链接）');
+  var shareId = shareIdOf(share);
+  if (!shareId) return fail('BAD_ARGS', '不是迅雷分享链接，取不到 /s/<id>：' + share);
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+  var passCode = passCodeOf(share, q);
+  var notices = [];
+  var ctx = { token: '', deviceId: '', captcha: '' };
+  var session = {};
+
+  try {
+    session = await getSession();
+    ctx.token = pick(session, ['access_token', 'accessToken', 'token']);
+    ctx.captcha = pick(session, ['captcha_token', 'captchaToken', 'x_captcha_token']);
+    ctx.deviceId = pick(session, ['device_id', 'deviceId', 'x_device_id']);
+
+    if (action === 'list') {
+      var list = await listShare(shareId, passCode, pdirArg, '');
+      done({
+        ok: true,
+        drive: 'xunlei',
+        shareId: shareId,
+        title: list.title,
+        passCodeToken: list.passCodeToken,
+        files: list.files.map(function (f) {
+          return { fid: f.fid, name: f.name, size: f.size, isDir: f.isDir };
+        }),
+        notice: notices.join('\n')
+      });
+      return;
+    }
+
+    // ---- direct：转存 → 取详情 → 清理 ----
+    if (!ctx.token) {
+      return fail('NEED_LOGIN', '迅雷取直链需要登录态：宿主 session 里要有 access_token（迅雷分享列表可以匿名，直链不行）',
+        { notice: '请先在宿主里登录迅雷账号；或让宿主把 access_token 写进 session' });
+    }
+    if (!ctx.deviceId) ctx.deviceId = await fallbackDeviceId();
+    if (!ctx.deviceId) {
+      return fail('NEED_HOST_FP', '迅雷请求必须带 X-Device-Id，宿主没提供：session.device_id 与 mustard.device().androidId 都为空',
+        { notice: '宿主侧需要实现设备指纹：XunleiDeviceFingerprint 的 deviceId/peerId/devicesign，或把 deviceId 写进 session.device_id；建议扩展 mustard.device({fields:[\'xunleiDeviceId\']})' });
+    }
+    if (!ctx.captcha) {
+      notices.push('本次没有 X-Captcha-Token（宿主未提供 captcha_token）；若服务端要求验证码，会返回 NEED_HOST_FP');
+    }
+
+    // 1) fid 已经是本账号网盘里的文件（例如之前转存过）→ 直接取详情
+    var direct = await fileDetail(fidArg, true);
+    if (direct) return finishLink(direct, '已就绪（该 fid 在网盘内，未走转存）');
+
+    // 2) 否则按分享路径：取 pass_code_token → 临时目录 → 转存 → 详情
+    var info = await listShare(shareId, passCode, pdirArg, ctx.captcha);
+    if (!containsFid(info.files, fidArg)) {
+      return fail('NO_LINK', '分享里找不到 fid=' + fidArg + '（子目录请传 ?pdir=<父目录 fid>）');
+    }
+    var dirId = await ensureTempDir();
+    var newId = await restore(shareId, info.passCodeToken, dirId, fidArg);
+    var link = await fileDetail(newId, false);
+    // 直链自带签名，删掉临时文件不影响下载（对齐 YunX：取链后立即 batchDelete）
+    if (q.get('keep') !== '1') await batchDelete(newId);
+    finishLink(link, '已转存到「' + TEMP_DIR + '」并取链，临时文件已清理（?keep=1 可保留）');
+  } catch (e) {
+    if (finished) return;
+    var code = (e && e.code) || 'NO_LINK';
+    var extra = notices.length ? { notice: notices.join('\n') } : undefined;
+    fail(code, (e && e.message) || '迅雷解析失败', extra);
+  }
+
+  function finishLink(link, note) {
+    if (note) notices.push(note);
+    done({
+      ok: true,
+      drive: 'xunlei',
+      url: link.url,
+      filename: link.filename,
+      size: link.size,
+      headers: {
+        'User-Agent': WEB_UA,
+        'Referer': 'https://pan.xunlei.com/'
+      },
+      notice: notices.join('\n')
+    });
+  }
+
+  // ------------------------------------------------------------------ 工具
+
+  function shareIdOf(link) {
+    var m = String(link).match(/\/s\/([A-Za-z0-9_-]+)/);
+    return m ? m[1] : '';
+  }
+
+  /** 提取码：host 传的 ?pwd=/?passcode=，其次链接里的 ?pwd= / #pwd / ?password= */
+  function passCodeOf(link, params) {
+    var v = params.get('pwd') || params.get('passcode') || '';
+    if (v) return v.replace(/[^A-Za-z0-9]/g, '');
+    try {
+      var u = new URL(link);
+      v = u.searchParams.get('pwd') || u.searchParams.get('passcode') || u.searchParams.get('password') || '';
+      if (v) return v.replace(/[^A-Za-z0-9]/g, '');
+      var frag = String(u.hash || '').replace(/^[#!]/, '');
+      var fm = frag.match(/^(?:pwd=|password=)?([A-Za-z0-9]{4,8})$/);
+      if (fm) return fm[1];
+    } catch (e) { /* ignore */ }
+    var m = String(link).match(/[?&#](?:pwd|passcode|password)=([A-Za-z0-9]{4,8})/);
+    return m ? m[1] : '';
+  }
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  /** 从 session 顶层或 session.xunlei / session.credentials 里取字段 */
+  function pick(sess, keys) {
+    if (!sess) return '';
+    var scopes = [sess, sess.xunlei, sess.credentials, sess.auth];
+    for (var s = 0; s < scopes.length; s++) {
+      var o = scopes[s];
+      if (!o || typeof o !== 'object') continue;
+      for (var i = 0; i < keys.length; i++) {
+        var v = o[keys[i]];
+        if (typeof v === 'string' && v) return v;
+      }
+    }
+    return '';
+  }
+
+  async function fallbackDeviceId() {
+    var d = mustard.device({ fields: ['androidId'] });
+    if (d && typeof d.then === 'function') d = await d;
+    var id = (d && d.androidId) || '';
+    notices.push('deviceId 回退为设备 androidId（宿主未提供迅雷专用 deviceId）');
+    return id;
+  }
+
+  function enc(v) {
+    return encodeURIComponent(String(v == null ? '' : v));
+  }
+
+  function headersFor(opt) {
+    var anonymous = !!(opt && opt.anonymous);
+    var h = {
+      'User-Agent': WEB_UA,
+      'X-Client-Version': CLIENT_VERSION,
+      'Content-Type': 'application/json',
+      'Accept': 'application/json, text/plain, */*',
+      'Origin': 'https://pan.xunlei.com',
+      'Referer': 'https://pan.xunlei.com/'
+    };
+    if (ctx.deviceId) h['X-Device-Id'] = ctx.deviceId;
+    if (ctx.captcha) h['X-Captcha-Token'] = ctx.captcha;
+    if (ctx.token && !anonymous) h['Authorization'] = 'Bearer ' + ctx.token;
+    return h;
+  }
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'NO_LINK', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'NO_LINK', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(text) {
+    if (text && typeof text === 'object') return text;
+    try { return JSON.parse(text || ''); } catch (e) { return null; }
+  }
+
+  /** 迅雷错误 → 统一错误码：captcha_invalid 只能靠宿主的签名令牌；401/unauthenticated = 登录态问题 */
+  function xlError(json, status) {
+    var err = (json && (json.error || json.error_description)) || '';
+    var msg = (json && (json.error_description || json.message)) || err || ('HTTP ' + status);
+    var all = '';
+    try { all = JSON.stringify(json || {}); } catch (e) { all = ''; }
+    if (err === 'captcha_invalid' || /captcha_invalid/i.test(all)) {
+      return { code: 'NEED_HOST_FP', message: '迅雷要求验证码签名（X-Captcha-Token），插件内无法生成：' + msg };
+    }
+    if (status === 401 || err === 'unauthenticated') {
+      return { code: 'NEED_LOGIN', message: '迅雷登录态失效：' + msg };
+    }
+    if (/client_id not match/i.test(all)) {
+      return { code: 'NEED_HOST_FP', message: '迅雷客户端凭据不匹配（需宿主固定 client_id 与签名）：' + msg };
+    }
+    return { code: 'NO_LINK', message: String(msg) };
+  }
+
+  async function pan(url, opt) {
+    opt = opt || {};
+    var args = {
+      url: url,
+      method: opt.method || 'GET',
+      headers: headersFor(opt),
+      as: 'text',
+      timeoutSec: opt.timeoutSec || 20
+    };
+    if (args.method !== 'GET' && opt.body !== undefined) args.body = JSON.stringify(opt.body);
+    var res = await rq(args);
+    return { status: res.status, json: parseJson(res.body) };
+  }
+
+  function unwrap(res) {
+    var j = res.json;
+    if (!j) throw { code: 'NO_LINK', message: '迅雷返回非 JSON（HTTP ' + res.status + '），可能被风控或分享失效' };
+    if (res.status >= 400 || j.error) throw xlError(j, res.status);
+    return j.data || j;
+  }
+
+  /** 分享列表/子目录列表；匿名可读，token 失效时自动退回匿名重试一次 */
+  async function panShare(url, opt) {
+    var res = await pan(url, opt);
+    if (ctx.token && !(opt && opt.anonymous) &&
+      (res.status === 401 || (res.json && (res.json.error === 'unauthenticated' || res.json.error === 'captcha_invalid')))) {
+      notices.push('迅雷登录态不可用，分享列表已退回匿名通道');
+      res = await pan(url, { anonymous: true, timeoutSec: (opt && opt.timeoutSec) || 20 });
+    }
+    return res;
+  }
+
+  async function listShare(shareId, passCode, parentId, captcha) {
+    var passCodeToken = '';
+    var title = '';
+    var files = [];
+    var pageToken = '';
+
+    if (!parentId) {
+      for (var p = 0; p < MAX_PAGES; p++) {
+        var url = PAN + '/share?share_id=' + enc(shareId) +
+          '&pass_code=' + enc(passCode) +
+          '&limit=100&page_token=' + enc(pageToken) +
+          '&thumbnail_size=SIZE_SMALL';
+        var res = await panShare(url);
+        var data = unwrap(res);
+        checkShareStatus(data);
+        title = data.title || title;
+        passCodeToken = data.pass_code_token || passCodeToken;
+        files = files.concat(mapFiles(data.files));
+        pageToken = data.next_page_token || '';
+        if (!pageToken) break;
+      }
+      return { files: files, title: title, passCodeToken: passCodeToken };
+    }
+
+    // 子目录：先拿 pass_code_token，再走 share/detail
+    var base = unwrap(await panShare(PAN + '/share?share_id=' + enc(shareId) +
+      '&pass_code=' + enc(passCode) + '&limit=1&page_token=&thumbnail_size=SIZE_SMALL'));
+    checkShareStatus(base);
+    passCodeToken = base.pass_code_token || '';
+    title = base.title || '';
+    pageToken = '';
+    for (var i = 0; i < MAX_PAGES; i++) {
+      var durl = PAN + '/share/detail?share_id=' + enc(shareId) +
+        '&parent_id=' + enc(parentId) +
+        '&pass_code_token=' + enc(passCodeToken) +
+        '&limit=100&page_token=' + enc(pageToken) +
+        '&thumbnail_size=SIZE_SMALL';
+      var dres = await panShare(durl);
+      var ddata = unwrap(dres);
+      files = files.concat(mapFiles(ddata.files));
+      pageToken = ddata.next_page_token || '';
+      if (!pageToken) break;
+    }
+    return { files: files, title: title, passCodeToken: passCodeToken };
+  }
+
+  function checkShareStatus(data) {
+    var st = data.share_status || '';
+    if (st === 'PASS_CODE_NEED' || st === 'PASS_CODE_EMPTY') {
+      throw { code: 'NO_LINK', message: '迅雷分享需要提取码：在链接后加 ?pwd=XXXX，或让宿主把提取码一起传进来' };
+    }
+    if (st === 'PASS_CODE_ERROR') {
+      throw { code: 'NO_LINK', message: '迅雷提取码错误' };
+    }
+  }
+
+  function mapFiles(arr) {
+    var out = [];
+    arr = arr || [];
+    for (var i = 0; i < arr.length; i++) {
+      var it = arr[i] || {};
+      out.push({
+        fid: it.id || '',
+        name: it.name || '',
+        size: Number(it.size || 0),
+        isDir: it.kind === 'drive#folder'
+      });
+    }
+    return out;
+  }
+
+  function containsFid(files, fid) {
+    for (var i = 0; i < files.length; i++) if (files[i].fid === fid) return true;
+    return false;
+  }
+
+  /** GET /drive/v1/files/{id} → 直链；silent=true 时失败返回 null（用于「这个 fid 是否已在网盘」探测） */
+  async function fileDetail(fid, silent) {
+    var url = PAN + '/files/' + enc(fid) +
+      '?_magic=2021&usage=PLAY&thumbnail_size=SIZE_LARGE' +
+      '&with=hdr10&with=subtitle_files&with=task&with=public_share_tag';
+    var res = await pan(url);
+    if (res.status >= 400 || (res.json && res.json.error)) {
+      if (silent) return null;
+      unwrap(res);
+    }
+    var data = (res.json && (res.json.data || res.json)) || {};
+    var links = data.links || {};
+    var octet = links['application/octet-stream'] || {};
+    var u = octet.url || data.web_content_link || '';
+    if (!u) {
+      if (silent) return null;
+      throw { code: 'NO_LINK', message: '迅雷文件详情没有返回下载地址（可能未转存 / 无权限）' };
+    }
+    return { url: u, filename: data.name || '', size: Number(data.size || 0) };
+  }
+
+  /** 我的网盘根目录找临时转存目录，没有就建一个 */
+  async function ensureTempDir() {
+    var filters = JSON.stringify({ trashed: { eq: false } });
+    var url = PAN + '/files?parent_id=&page_token=' + '&limit=100&filters=' + enc(filters) + '&thumbnail_size=SIZE_SMALL';
+      '&thumbnail_size=SIZE_SMALL';
+    var data = unwrap(await pan(url));
+    var files = data.files || [];
+    for (var i = 0; i < files.length; i++) {
+      if (files[i] && files[i].kind === 'drive#folder' && files[i].name === TEMP_DIR && files[i].id) {
+        return files[i].id;
+      }
+    }
+    var created = unwrap(await pan(PAN + '/files', {
+      method: 'POST',
+      body: { kind: 'drive#folder', name: TEMP_DIR, parent_id: '', space: '' }
+    }));
+    var id = created.id || '';
+    if (!id) throw { code: 'NO_LINK', message: '迅雷创建临时目录失败' };
+    notices.push('已在迅雷网盘根目录创建「' + TEMP_DIR + '」');
+    return id;
+  }
+
+  async function restore(shareId, passCodeToken, parentId, fid) {
+    var data = unwrap(await pan(PAN + '/share/restore', {
+      method: 'POST',
+      timeoutSec: 25,
+      body: {
+        share_id: shareId,
+        pass_code_token: passCodeToken || '',
+        parent_id: parentId,
+        ancestor_ids: [],
+        file_ids: [fid],
+        specify_parent_id: true
+      }
+    }));
+    var trace = (data.params && data.params.trace_file_ids) || '';
+    var newId = '';
+    if (typeof trace === 'string' && trace) {
+      try {
+        var map = JSON.parse(trace);
+        newId = map[fid] || '';
+      } catch (e) { /* trace 不是 JSON 就走 file_id 兜底 */ }
+    } else if (trace && typeof trace === 'object') {
+      newId = trace[fid] || '';
+    }
+    if (!newId) newId = data.file_id || '';
+    if (!newId) throw { code: 'NO_LINK', message: '迅雷转存没有返回新文件 id（分享可能需要提取码或已失效）' };
+    return newId;
+  }
+
+  async function batchDelete(fid) {
+    try {
+      await pan(PAN + '/files:batchDelete', { method: 'POST', body: { ids: [fid], space: '' } });
+    } catch (e) {
+      notices.push('临时转存文件清理失败（不影响下载）：' + ((e && e.message) || ''));
+    }
+  }
+})();
+</script>

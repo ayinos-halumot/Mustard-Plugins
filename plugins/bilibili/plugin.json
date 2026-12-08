@@ -1,0 +1,45 @@
+{
+  "id": "bilibili",
+  "name": "哔哩哔哩",
+  "version": 2,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "B 站视频：wbi 签名取 DASH 最高画质（qn=120 → 64 降级），分轨时附音频轨供宿主合轨",
+  "author": "Mustard",
+  "match": [
+    "^https?://(www\\.|m\\.)?bilibili\\.com/video/",
+    "^https?://b23\\.tv/",
+    "^https?://bili2233\\.cn/"
+  ],
+  "permissions": [
+    "request:*.bilibili.com",
+    "request:*.bilivideo.com",
+    "request:*.bilivideo.cn",
+    "request:*.biliapi.net",
+    "request:*.hdslb.com",
+    "request:*.szbdyd.com",
+    "request:*.mcdn.bilivideo.cn",
+    "request:*.akamaized.net",
+    "request:*.mountaintoys.cn",
+    "request:*.b23.tv",
+    "request:*.bili2233.cn",
+    "session",
+    "login",
+    "download"
+  ],
+  "timeoutSec": 45,
+  "login": {
+    "url": "https://passport.bilibili.com/login",
+    "domains": ["bilibili.com", "passport.bilibili.com", "www.bilibili.com"],
+    "cookieDomains": ["bilibili.com"]
+  },
+  "settings": [
+    {
+      "key": "pageIndex",
+      "label": "分P（1 / 2 / … / all = 全部）",
+      "type": "input",
+      "default": "1"
+    }
+  ]
+}
