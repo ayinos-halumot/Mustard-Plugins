@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-08T15:07:18.003Z",
+  "plugins": [
+    {
+      "id": "example-drive",
+      "name": "示例网盘",
+      "version": 1,
+      "spec": "1.0",
+      "type": "drive",
+      "minApp": "2.0.0",
+      "desc": "最小网盘插件示例：实现 list（列文件）与 direct（取直链）两个动作",
+      "sha256": "b7ea372c21af79c2c293fd0c57df1934a52d865e697a7cb419a84d7281f917ed",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/example-drive-v1.mustard"
+    },
+    {
+      "id": "example-media",
+      "name": "示例站点",
+      "version": 1,
+      "spec": "1.0",
+      "type": "media",
+      "minApp": "2.0.0",
+      "desc": "最小可用媒体插件示例：抓一页 HTML，把图片交回宿主",
+      "sha256": "ad4fad14d2e942b6974935a4b861accca56bfa90457814d49facf310ce0802a1",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/example-media-v1.mustard"
+    }
+  ]
+}

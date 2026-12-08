@@ -1,0 +1,108 @@
+#!/usr/bin/env node
+// 插件静态校验：node scripts/check.mjs
+// 校验 manifest 必填项、match 正则、权限声明、入口文件、文件大小、<script> 语法。
+// 纯 Node，无第三方依赖。
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = path.resolve(process.cwd());
+const PLUGINS = path.join(ROOT, 'plugins');
+const MAX_FILE = 512 * 1024;
+const MAX_FILES = 40;
+const TYPES = new Set(['media', 'drive']);
+
+let errors = 0;
+let warnings = 0;
+const err = (id, m) => { errors++; console.log(`  ✗ [${id}] ${m}`); };
+const warn = (id, m) => { warnings++; console.log(`  ! [${id}] ${m}`); };
+
+function walk(dir, base = '') {
+  const out = [];
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name);
+    const rel = base ? base + '/' + name : name;
+    const st = fs.statSync(full);
+    if (st.isDirectory()) out.push(...walk(full, rel));
+    else out.push({ rel, full, size: st.size });
+  }
+  return out;
+}
+
+function checkScripts(id, html) {
+  const blocks = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]);
+  blocks.forEach((code, i) => {
+    try {
+      new Function(code);
+    } catch (e) {
+      err(id, `index.html 第 ${i + 1} 个 <script> 语法错误：${e.message}`);
+    }
+  });
+  if (!html.includes('mustard.finish')) warn(id, 'index.html 未调用 mustard.finish，解析会一直等到超时');
+  if (!html.includes('URLSearchParams') && !html.includes('searchParams')) warn(id, '没有从 query 读取参数（宿主用 ?url= 传参，不是 hash）');
+}
+
+function checkOne(id) {
+  console.log(`\n[${id}]`);
+  const dir = path.join(PLUGINS, id);
+  const mf = path.join(dir, 'plugin.json');
+  if (!fs.existsSync(mf)) return err(id, '缺少 plugin.json');
+
+  let m;
+  try {
+    m = JSON.parse(fs.readFileSync(mf, 'utf8'));
+  } catch (e) {
+    return err(id, `plugin.json 不是合法 JSON：${e.message}`);
+  }
+
+  for (const k of ['id', 'name', 'version', 'type']) {
+    if (m[k] === undefined || m[k] === '') err(id, `缺少必填字段 ${k}`);
+  }
+  if (m.id && m.id !== id) err(id, `目录名与 id 不一致（${m.id}）`);
+  if (m.type && !TYPES.has(m.type)) err(id, `type 非法：${m.type}（可选 media / drive）`);
+
+  (Array.isArray(m.match) ? m.match : []).forEach((r, i) => {
+    try {
+      new RegExp(r);
+    } catch (e) {
+      err(id, `match[${i}] 正则非法：${e.message}`);
+    }
+  });
+  if (!Array.isArray(m.match) || !m.match.length) warn(id, '没有 match，用户只能手动选用该插件');
+
+  const perms = Array.isArray(m.permissions) ? m.permissions : [];
+  if (!perms.length) warn(id, '没有声明 permissions，桥会拒绝所有能力');
+  if (perms.includes('request:*')) warn(id, '使用了 request:*（任意域名）');
+  if (!perms.includes('download')) warn(id, '没声明 download：只能解析、不能下载');
+  if (m.type === 'drive' && !perms.includes('session')) warn(id, '网盘插件通常需要 session 权限读取登录态');
+
+  const files = walk(dir);
+  if (files.length > MAX_FILES) err(id, `文件数 ${files.length} 超过上限 ${MAX_FILES}`);
+  files.forEach((f) => {
+    if (f.size > MAX_FILE) err(id, `${f.rel} 超过 512KB`);
+  });
+
+  const entry = path.join(dir, 'ui/index.html');
+  if (m.type === 'media' || m.type === 'drive') {
+    if (!fs.existsSync(entry)) err(id, '缺少 ui/index.html');
+    else checkScripts(id, fs.readFileSync(entry, 'utf8'));
+  }
+
+  if (m.login) {
+    if (!m.login.url) err(id, '声明了 login 但缺 login.url');
+    if (!perms.includes('login')) err(id, '声明了 login 但 permissions 没有 login');
+  }
+
+  console.log(`  文件 ${files.length} 个，权限 ${perms.length} 条`);
+}
+
+const ids = fs.existsSync(PLUGINS)
+  ? fs.readdirSync(PLUGINS).filter((d) => fs.statSync(path.join(PLUGINS, d)).isDirectory())
+  : [];
+if (!ids.length) {
+  console.log('没有插件目录');
+  process.exit(1);
+}
+ids.forEach(checkOne);
+console.log(`\n结果：${ids.length} 个插件，错误 ${errors} 条，警告 ${warnings} 条`);
+process.exit(errors ? 1 : 0);

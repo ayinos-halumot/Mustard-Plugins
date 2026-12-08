@@ -1,0 +1,12 @@
+{
+  "id": "example-media",
+  "name": "示例站点",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "最小可用媒体插件示例：抓一页 HTML，把图片交回宿主",
+  "match": ["^https?://example\\.com/v/"],
+  "permissions": ["request:*.example.com", "download"],
+  "timeoutSec": 30
+}

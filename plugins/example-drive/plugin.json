@@ -1,0 +1,17 @@
+{
+  "id": "example-drive",
+  "name": "示例网盘",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "drive",
+  "description": "最小网盘插件示例：实现 list（列文件）与 direct（取直链）两个动作",
+  "match": ["^https?://pan\\.example\\.com/s/"],
+  "permissions": ["request:*.example.com", "session", "login", "download"],
+  "login": {
+    "url": "https://pan.example.com/",
+    "domains": ["example.com"],
+    "fresh": false
+  },
+  "timeoutSec": 40
+}

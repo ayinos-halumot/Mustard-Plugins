@@ -1,0 +1,41 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>示例媒体插件</title>
+<script>
+/**
+ * 最小媒体插件：宿主用 ?url= 把目标链接传进来（注意是 query，不是 hash）。
+ * 抓页面 → 取标题与图片 → mustard.finish 交回。
+ */
+(async function () {
+  var target = new URL(location.href).searchParams.get('url');
+  if (!target) {
+    mustard.finish({ ok: false, error: { code: 'PARSE_FAILED', message: '缺少 url 参数' }, media: [] });
+    return;
+  }
+
+  var res = await mustard.request({ url: target, as: 'text' });
+  var html = res.body || '';
+
+  var title = (html.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '未命名';
+  var imgs = [];
+  var re = /<img[^>]+src="([^"]+)"/gi;
+  var m;
+  while ((m = re.exec(html)) !== null) imgs.push(m[1]);
+
+  mustard.finish({
+    ok: imgs.length > 0,
+    title: title.trim(),
+    meta: { platform: 'example', title: title.trim(), quality: '原图' },
+    media: imgs.map(function (u, i) {
+      return {
+        url: u,
+        kind: 'image',
+        index: i + 1,
+        total: imgs.length,
+        headers: { 'Referer': 'https://example.com/' }
+      };
+    }),
+    notice: imgs.length ? '' : '页面上没找到图片'
+  });
+})();
+</script>

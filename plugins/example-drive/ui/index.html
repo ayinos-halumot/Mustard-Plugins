@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>示例网盘插件</title>
+<script>
+/**
+ * 网盘插件契约（宿主调用时带 ?action=）：
+ *   action=list   &url=<分享链接>              → 返回 { ok, files:[{fid,name,size,isDir}] }
+ *   action=direct &url=<分享链接>&fid=<文件id>  → 返回 { ok, url, headers }
+ * 登录态由宿主注入（Cookie 自动带上），插件只管 HTTP 编排。
+ */
+(async function () {
+  var q = new URL(location.href).searchParams;
+  var action = q.get('action') || 'list';
+  var share = q.get('url') || '';
+
+  if (!share) {
+    mustard.finish({ ok: false, error: { code: 'BAD_ARGS', message: '缺少 url' } });
+    return;
+  }
+
+  if (action === 'list') {
+    var r = await mustard.request({ url: share, as: 'text' });
+    var files = parseFiles(r.body || '');
+    mustard.finish({ ok: files.length > 0, files: files });
+    return;
+  }
+
+  if (action === 'direct') {
+    var fid = q.get('fid') || '';
+    var d = await mustard.request({ url: share + '?fid=' + encodeURIComponent(fid), as: 'json' });
+    var body = typeof d.body === 'string' ? JSON.parse(d.body) : d.body;
+    if (!body || !body.download_url) {
+      mustard.finish({ ok: false, error: { code: 'NO_LINK', message: '没拿到直链，可能需要登录' } });
+      return;
+    }
+    mustard.finish({
+      ok: true,
+      url: body.download_url,
+      headers: { 'Referer': 'https://pan.example.com/', 'User-Agent': navigator.userAgent }
+    });
+  }
+})();
+
+/** 示例解析：真实站点请换成它的接口返回结构 */
+function parseFiles(html) {
+  var out = [];
+  var re = /data-fid="([^"]+)"[^>]*data-name="([^"]+)"/g;
+  var m;
+  while ((m = re.exec(html)) !== null) {
+    out.push({ fid: m[1], name: m[2], size: 0, isDir: false });
+  }
+  return out;
+}
+</script>
