@@ -66,6 +66,12 @@
   var UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
   var HDR = { 'Referer': 'https://www.xiaohongshu.com/', 'User-Agent': UA };
 
+  // 全局时间预算：9 张图 × 最多 4 条 CDN 线路的 HEAD，最坏会超过宿主 60s 超时 → 到点就停
+  var DEADLINE_MS = 35000;
+  var PROBE_TIMEOUT_S = 4;          // 单次探测超时
+  var deadline = Date.now() + DEADLINE_MS;
+  function outOfBudget() { return Date.now() >= deadline; }
+
   /* ───────────── 从 HTML 里抠 __INITIAL_STATE__ ───────────── */
 
   /** 括号配对扫描（服务端会塞裸 undefined，不能直接 JSON.parse） */
@@ -124,24 +130,29 @@
       if (looksLikeNote(node)) {
         if (!noteId) return node;
         var nid = node.noteId || node.id || '';
-        if (!nid || String(nid) === String(noteId)) return node;
-        // noteId 对不上也先记住，作为兜底候选
-        node.__fallback = true;
+        // 已知 noteId 时严格匹配：只有 noteId 完全一致才算命中。
+        // 页面里常同时挂着推荐笔记等诱饵对象（noteId 不同或干脆没有），这类候选只在最后兜底用。
+        if (nid && String(nid) === String(noteId)) return node;
       }
       var keys = Object.keys(node);
       for (var i = 0; i < keys.length; i++) {
         var v = node[keys[i]];
         if (!v || typeof v !== 'object') continue;
         var r = walk(v, depth + 1);
-        if (r && !r.__fallback) return r;
+        if (r) return r;
       }
       return null;
     }
     var hit = walk(root, 0);
     if (hit) return hit;
-    // 兜底：任何看起来像笔记的对象
-    for (var k = 0; k < seen.length; k++) if (looksLikeNote(seen[k])) return seen[k];
-    return null;
+    // 兜底：优先用没有 noteId 的候选，其次才用 noteId 对不上的（可能存在诱饵，只作最后一档）
+    var loose = null;
+    for (var k = 0; k < seen.length; k++) {
+      if (!looksLikeNote(seen[k])) continue;
+      if (!(seen[k].noteId || seen[k].id)) return seen[k];
+      if (!loose) loose = seen[k];
+    }
+    return loose;
   }
 
   /* ───────────── 去水印原图 ───────────── */
@@ -154,30 +165,38 @@
   }
 
   async function headOk(u) {
+    if (outOfBudget()) return null;
     try {
-      var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: HDR, timeoutSec: 8 });
-      var s = r.status || 0;
+      var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: HDR, timeoutSec: PROBE_TIMEOUT_S });
+      var s = Number(r.status) || 0;
       if (!s) return null;                 // 桥不支持 HEAD → 未知
-      return s >= 200 && s < 400;
+      if (s === 404 || s === 410) return false;   // 只有 404/410 才算这条线路没有这张图
+      if (s >= 400) return null;           // 403/405/429：只是不许 HEAD，不代表不存在
+      return true;                         // 2xx / 3xx
     } catch (e) { return null; }
   }
 
-  // 去水印原图 CDN 有四条线路（bd/qc/hw/qn），按可用性挑一条，命中后整批沿用
+  // 去水印原图 CDN 有四条线路（bd/qc/hw/qn）。只缓存「哪条线路可用」（imgHost），
+  // 单张图在这条线路上 404 只降级这一张图，不清空线路缓存；连续两张都失败才认为线路失效、重新选线。
   var IMG_CDNS = ['https://sns-img-bd.xhscdn.com', 'https://sns-img-qc.xhscdn.com', 'https://sns-img-hw.xhscdn.com', 'https://sns-img-qn.xhscdn.com'];
   var imgHost = '';
-  /** 返回 {url} 命中 / {unknown:true} 探测不可用 / {} 不存在 */
+  var imgHostFails = 0;
+  /** 返回 {url} 命中 / {unknown:true} 探测不可用或超预算 / {} 这张图没有原图 */
   async function originalImageUrl(id) {
     if (imgHost) {
       var u0 = imgHost + '/' + id;
       var ok0 = await headOk(u0);
-      if (ok0 === true) return { url: u0 };
+      if (ok0 === true) { imgHostFails = 0; return { url: u0 }; }
       if (ok0 === null) return { unknown: true };
-      imgHost = '';
+      // 这条线路上没有这张图（404）→ 只降级这一张，继续用同一条线路处理后面的图
+      if (++imgHostFails < 2) return {};
+      imgHost = ''; imgHostFails = 0;   // 连续两张都不在，八成是线路本身不可用了
     }
     for (var i = 0; i < IMG_CDNS.length; i++) {
+      if (outOfBudget()) return { unknown: true };
       var u = IMG_CDNS[i] + '/' + id;
       var ok = await headOk(u);
-      if (ok === true) { imgHost = IMG_CDNS[i]; return { url: u }; }
+      if (ok === true) { imgHost = IMG_CDNS[i]; imgHostFails = 0; return { url: u }; }
       if (ok === null) return { unknown: true };   // 探测不可用，交给调用方按页面地址取
     }
     return {};
@@ -248,10 +267,10 @@
     /* ④ 图集 */
     var images = note.imageList || [];
     var media = [];
-    var origOk = null;      // 原图域名是否可用（探一次，整批沿用）
-    var origOkCount = 0;
+    var origOkCount = 0;    // 换成去水印原图的张数
     var degradedCount = 0;
     var probeUnknown = false;
+    var budgetHit = false;
 
     for (var i = 0; i < images.length; i++) {
       var im = images[i] || {};
@@ -260,16 +279,16 @@
       if (!u) continue;
 
       var url = u, quality = '默认档';
+      if (outOfBudget()) budgetHit = true;
       var id = imageIdOf(u) || String(im.traceId || im.trace_id || '');
-      if (id && /^[0-9a-zA-Z]{20,}$/.test(id) && origOk !== false) {
+      // 按图独立判定：某张图原图 404 只降级这张，后面的图继续探（可用线路缓存在 imgHost）
+      if (!budgetHit && id && /^[0-9a-zA-Z]{20,}$/.test(id)) {
         var orig = await originalImageUrl(id);
         if (orig.url) {
-          origOk = true;
           url = orig.url;
           quality = '原图';
           origOkCount++;
         } else {
-          origOk = false;
           if (orig.unknown) probeUnknown = true;
         }
       }
@@ -328,8 +347,10 @@
 
     /* ⑥ 降级说明 */
     var notices = [];
-    if (origOkCount) notices.push(origOkCount + ' 张图已换取 sns-img-bd 去水印原图');
-    if (degradedCount && origOk !== null) notices.push(degradedCount + ' 张图原图不可用，按页面给的最大档取');
+    var hostName = imgHost ? imgHost.replace(/^https:\/\//, '') : '';
+    if (origOkCount) notices.push(origOkCount + ' 张图已换取 ' + (hostName || 'sns-img') + ' 去水印原图');
+    if (degradedCount) notices.push(degradedCount + ' 张图原图不可用，按页面给的最大档取');
+    if (budgetHit) notices.push('探测到时间预算上限（35s）提前返回，剩余图片按页面给的地址取');
     if (probeUnknown) notices.push('部分资源探测不可用（HEAD 不通），按页面给的地址取');
     if (videoQuality) notices.push('视频档：' + videoQuality);
     if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');

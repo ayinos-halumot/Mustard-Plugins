@@ -15,7 +15,9 @@
  * 能拿：九宫格图（逐张探测 original/large/orj1080/mw2000 的真实字节数，取最大）、
  *      视频 media_info 直链（多字段兜底）、视频页兜底捞 mp4、实况照片配套短视频
  * 拿不到：付费/仅粉丝可见、需要登录的受限微博（接口 data 为空或 errno 非 0）
- * 降级：探测全失败 → 用接口给的 large（mw2000）；桥不支持 HEAD/Range → 按 original 取
+ * 降级：四档全探完再按真实字节数取最大（original/large 是同一文件的两个别名，命中不提前退出），
+ *      某档探测失败只跳过该档；探测全失败 → 用接口给的 large（mw2000）；
+ *      到时间预算（35s）就停止探测、按已探到的最优档返回（宿主 60s 超时留余量）
  */
 (async function () {
   'use strict';
@@ -76,8 +78,14 @@
   /* ───────────────────── 图床档位 ───────────────────── */
   // 同一 pid 换档位只改路径里那一段；档位名不代表画质，真实排序见文件头实测注释
   var SPEC_RE = /\/(orj1080|orj360|mw2000|large|bmiddle|thumbnail|thumb150|square|wap\d+)\//;
-  // 按「可能最大」的优先顺序探测；original 与 large 在微博是同一个文件，命中即停
+  // 探测顺序：四档全部探完再比真实字节数（original 与 large 是同一文件的两个别名，命中也不提前退出）
   var SPEC_ORDER = ['original', 'large', 'orj1080', 'mw2000'];
+
+  // 全局时间预算：9 图 × 4 档 × 最多 2 种探测，最坏远超宿主 60s 超时 → 到点就停，按已探到的最优档返回
+  var DEADLINE_MS = 35000;
+  var PROBE_TIMEOUT_S = 4;          // 单次探测超时（HEAD 或 Range）
+  var deadline = Date.now() + DEADLINE_MS;
+  function outOfBudget() { return Date.now() >= deadline; }
 
   function headerOf(headers, name) {
     if (!headers) return '';
@@ -89,28 +97,36 @@
     return '';
   }
 
-  /** 取这张图的真实字节数：先 HEAD（拿 content-length），不成再 Range 1 字节（拿 content-range）。
-   *  返回 null 表示这个档不存在（404/403）或桥不给头（未知，按存在处理由调用方决定）。 */
+  /** 取这张图的真实字节数：先 HEAD（拿 content-length）；HEAD 拿不到或被拒（403/405/429）时
+   *  改用 Range: bytes=0-0 读 content-range，不因 HEAD 被拒就判「档不存在」。
+   *  返回 { ok:true, size } 存在 / { ok:false } 确认不存在（只有 404/410）/
+   *  { ok:null } 探测不可用（403/429/桥不支持等，不代表档位不存在）。 */
   async function sizeOf(u) {
+    if (outOfBudget()) return { ok: null, size: 0, budget: true };
+
     var r;
     try {
-      r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: IMG_REF, timeoutSec: 10 });
-      var st = r.status || 0;
-      if (st >= 400) return { ok: false, size: 0 };
+      r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: IMG_REF, timeoutSec: PROBE_TIMEOUT_S });
+      var st = Number(r.status) || 0;
+      if (st === 404 || st === 410) return { ok: false, size: 0 };   // 只有 404/410 才算档位不存在
       if (st >= 200 && st < 400) {
         var cl = headerOf(r.headers, 'content-length');
         if (cl) return { ok: true, size: Number(cl) || 0 };
       }
-    } catch (e) { /* 退到 Range */ }
+      // 403/405/429/5xx：服务端只是不许 HEAD，档位可能好着 → 不判死，往下走 Range
+    } catch (e) { /* 桥不支持 HEAD 或超时 → 退到 Range */ }
+
+    if (outOfBudget()) return { ok: null, size: 0, budget: true };
 
     try {
       var h = {};
       for (var k in IMG_REF) if (Object.prototype.hasOwnProperty.call(IMG_REF, k)) h[k] = IMG_REF[k];
       h['Range'] = 'bytes=0-0';
-      r = await mustard.request({ url: u, method: 'GET', as: 'text', headers: h, timeoutSec: 10 });
-      var s2 = r.status || 0;
-      if (s2 >= 400) return { ok: false, size: 0 };
-      var cr = headerOf(r.headers, 'content-range') || headerOf(r.headers, 'Content-Range');
+      r = await mustard.request({ url: u, method: 'GET', as: 'text', headers: h, timeoutSec: PROBE_TIMEOUT_S });
+      var s2 = Number(r.status) || 0;
+      if (s2 === 404 || s2 === 410) return { ok: false, size: 0 };
+      if (s2 >= 400) return { ok: null, size: 0 };   // Range 也被拒（403/429…）：换方式也拿不到，按未知处理
+      var cr = headerOf(r.headers, 'content-range');
       var m = /\/(\d+)\s*$/.exec(cr);
       if (m) return { ok: true, size: Number(m[1]) };
       var ct = headerOf(r.headers, 'content-type');
@@ -143,7 +159,8 @@
     return 'https://' + (host || 'wx3.sinaimg.cn') + '/' + spec + '/' + pid + '.' + ext;
   }
 
-  /** 单张图：按真实字节数挑最大档；命中 original/large 立即返回（两者同文件） */
+  /** 单张图：四档全部探完，按真实字节数取最大；某档探测失败只跳过该档，不中断整轮。
+   *  到时间预算就停，按已探到的最优档返回（不再「命中 original 就 break」）。 */
   async function pickImage(pic) {
     var pid = pidOf(pic);
     var ext = extOf(pic);
@@ -151,15 +168,25 @@
     var fallback = ((pic.large && pic.large.url) || pic.url || '').replace(/^http:\/\//i, 'https://');
     if (!pid) return { url: fallback, quality: '接口档', degraded: true, unknown: true };
 
-    var best = null, probeUnknown = false;
+    var best = null, probeUnknown = false, budgetHit = false, unknownSpecs = 0;
     for (var i = 0; i < SPEC_ORDER.length; i++) {
+      if (outOfBudget()) { budgetHit = true; break; }
       var spec = SPEC_ORDER[i];
       var u = specUrl(pid, spec, ext, host);
       var r = await sizeOf(u);
-      if (r.ok === null) { probeUnknown = true; break; }
-      if (!r.ok) continue;
-      if (!best || r.size > best.size) best = { spec: spec, size: r.size, url: u };
-      if (spec === 'original' || spec === 'large') break;   // 原始档，不用再比
+      if (r.budget) { budgetHit = true; break; }
+      if (r.ok === null) {
+        // 这一档拿不到大小 → 只跳过它，继续探下一档
+        probeUnknown = true;
+        // 连续两档都探不到，说明桥/网络不支持探测，别把时间预算耗光
+        if (++unknownSpecs >= 2) break;
+        continue;
+      }
+      unknownSpecs = 0;
+      if (!r.ok) continue;                    // 404/410：该档确实不存在
+      if (!best) best = { spec: spec, size: r.size, url: u };
+      // 两边都拿不到大小时（size=0）不可比，保留先探到的档（original 优先）
+      else if (best.size > 0 && r.size > best.size) best = { spec: spec, size: r.size, url: u };
     }
     if (best) {
       return {
@@ -167,13 +194,20 @@
         quality: best.spec === 'original' || best.spec === 'large' ? '原图' : best.spec,
         spec: best.spec,
         bytes: best.size,
-        degraded: !(best.spec === 'original' || best.spec === 'large')
+        degraded: !(best.spec === 'original' || best.spec === 'large'),
+        budget: budgetHit
       };
     }
-    return { url: fallback, quality: probeUnknown ? '接口档（探测不可用）' : '接口档', degraded: true, unknown: probeUnknown };
+    return {
+      url: fallback,
+      quality: probeUnknown ? '接口档（探测不可用）' : '接口档',
+      degraded: true,
+      unknown: probeUnknown,
+      budget: budgetHit
+    };
   }
 
-  /** 并发 3 逐张探测，保持原顺序 */
+  /** 并发 3 逐张探测，保持原顺序；超出时间预算后每张都在 pickImage 里直接短路成接口档 */
   async function pickAll(pics, on) {
     var out = new Array(pics.length);
     var cursor = 0;
@@ -365,9 +399,19 @@
     if (usedRetweet) notices.push('外层微博没有媒体，已取转发的原博内容');
     if (!maxSpecOn) notices.push('已关闭「探测最大规格」，用的是接口给的 large（实际是 mw2000）');
     var probeFailed = maxSpecOn && picked.length && picked.every(function (x) { return x.unknown; });
+    var budgetHit = maxSpecOn && picked.some(function (x) { return x.budget; });
+    // 按「实际取到的档位名」统计，不再笼统写「均已取到 original」
+    var specTally = {}, specText = '';
+    if (maxSpecOn) {
+      picked.forEach(function (x) { if (x && x.spec) specTally[x.spec] = (specTally[x.spec] || 0) + 1; });
+      specText = Object.keys(specTally).map(function (k) { return k + '×' + specTally[k]; }).join('、');
+    }
     if (probeFailed) notices.push('图床探测不可用（HEAD/Range 都不通），按接口档取');
-    else if (maxSpecOn && degradedImgs) notices.push(degradedImgs + '/' + pics.length + ' 张图没探到 original，已退到该图最大可用档');
-    else if (maxSpecOn && pics.length) notices.push(pics.length + ' 张图均已取到 original 原图档');
+    else if (maxSpecOn && specText) {
+      notices.push((budgetHit ? '探测到时间预算上限（35s）提前返回，' : '') +
+        pics.length + ' 张图实际取到的档位：' + specText);
+      if (degradedImgs) notices.push(degradedImgs + ' 张只有 orj1080/mw2000 等重压档可探');
+    }
     if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');
     if (v && (v.quality === 'sd' || v.quality === 'ld')) notices.push('视频只拿到 ' + v.quality + ' 档（接口没给 hd）');
 

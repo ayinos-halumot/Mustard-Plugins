@@ -15,7 +15,8 @@
  *  - /1080 这类不存在的档位直接 HTTP 400 → 换档只能换成 /0，不能乱猜。
  *  - 数据中心 IP 直连会拿到 17KB 的「安全验证页」（含 secitptpage/verify），
  *    旧实现只看「长度 < 3000 且含环境异常」，这类页面漏判 → 最后报「没有媒体」。
- *    现在按页面特征识别，明确报 BLOCKED。
+ *    现在按页面特征识别，明确报 BLOCKED。「参数错误」不算风控，归为链接无效/文章不存在；
+ *    实况照片的视频只随图片作为动态照片输出，不再重复列为独立视频。
  */
 (async function () {
   'use strict';
@@ -120,6 +121,10 @@
     var base = String(u || '').split('?')[0];
     return /\/0$/.test(base);
   }
+  /** 视频地址的比较键：去协议、去 query（dis_t 是时效签名）、转小写 */
+  function videoKey(u) {
+    return String(u || '').replace(/^https?:/i, '').split('?')[0].split('#')[0].toLowerCase();
+  }
 
   var target = arg('url');
   if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
@@ -140,13 +145,20 @@
     var html = res.body || '';
     if (!html || html.length < 200) { fail('PARSE_FAILED', '返回内容为空'); return; }
 
-    /* 风控/验证页识别：正文容器不存在 + 出现拦截特征，才判定（避免误伤正常长文） */
+    /* 风控/验证页识别：正文容器不存在 + 出现拦截特征，才判定（避免误伤正常长文）。
+       「参数错误」是链接本身无效/文章不存在，不是风控；风控只认 secitptpage 等强特征。 */
     var hasContent = html.indexOf('js_content') >= 0 || html.indexOf('rich_media_content') >= 0;
-    var blockHit = /secitptpage|wappoc_appmsgcaptcha|环境异常|请在微信客户端打开|去验证|访问过于频繁|参数错误|该内容已被发布者删除/.test(html);
-    if (!hasContent && blockHit) {
-      fail('BLOCKED', /该内容已被发布者删除/.test(html)
-        ? '文章已被删除'
-        : '被微信风控拦截（安全验证页），请在微信内打开一次或稍后换网络重试');
+    var strongBlock = /secitptpage|wappoc_appmsgcaptcha|环境异常|请在微信客户端打开|去验证|访问过于频繁/.test(html);
+    var deleted = /该内容已被发布者删除/.test(html);
+    var invalidLink = deleted || /参数错误/.test(html);
+    if (!hasContent && (strongBlock || invalidLink)) {
+      if (strongBlock) {
+        fail('BLOCKED', '被微信风控拦截（安全验证页），请在微信内打开一次或稍后换网络重试');
+      } else if (deleted) {
+        fail('REMOVED', '文章已被发布者删除');
+      } else {
+        fail('REMOVED', '链接无效或文章不存在（页面提示「参数错误」）');
+      }
       return;
     }
     if (!hasContent && html.length < 30000) { fail('PARSE_FAILED', '页面里没有正文容器（不是图文文章？）'); return; }
@@ -219,6 +231,8 @@
     }
 
     // ② 图片消息型文章：正文没有 img，图片在 JSON 里（cdn_url 是主图，watermark_info 是水印版要排除）
+    var liveVideos = {};   // 已被某张图认领的实况视频（比较键见 videoKey）
+    var liveSkipped = 0;   // 因已被认领而不再输出为独立 video 的段数
     var pIdx = html.indexOf('picture_page_info_list');
     if (pIdx > 0) {
       var arrStart = html.indexOf('[', pIdx);
@@ -238,9 +252,16 @@
               var it = arr[pi] || {};
               var cdn = it.cdn_url || it.cdn_url_backup || '';
               var rec = cdn ? addImage(cdn, null) : null;
-              if (rec && it.live_photo) {
-                var lp = typeof it.live_photo === 'string' ? it.live_photo : (it.live_photo.video_url || it.live_photo.url || '');
-                if (lp) rec.extra = { motionUrl: unescapeHtml(lp) };
+              if (it.live_photo) {
+                var lpRaw = typeof it.live_photo === 'string'
+                  ? it.live_photo
+                  : (it.live_photo.video_url || it.live_photo.url || '');
+                var lp = unescapeHtml(lpRaw);
+                if (lp) {
+                  // 登记「这段实况视频属于某张图」：④ 里不能再把它当独立 video 输出，否则会重复下载
+                  liveVideos[videoKey(lp)] = 1;
+                  if (rec) rec.extra = { motionUrl: lp };
+                }
               }
             }
           } catch (e) { /* 结构变了就跳过，继续用 ① 的结果 */ }
@@ -280,9 +301,13 @@
     vids = vids.map(function (x) { return x.replace(/\\x26/g, '&').replace(/\\u0026/g, '&'); })
       .filter(function (x, i, a) { return a.indexOf(x) === i; });
     var seenVid = {};
-    vids.forEach(function (x) {
-      if (seenVid[x]) return;
+    vids = vids.filter(function (x) {
+      if (seenVid[x]) return false;
+      if (liveVideos[videoKey(x)]) { liveSkipped++; return false; }   // 已被实况照片认领，不再单独输出
       seenVid[x] = 1;
+      return true;
+    });
+    vids.forEach(function (x) {
       media.push({
         url: x,
         kind: 'video',
@@ -293,7 +318,7 @@
     });
 
     // ⑤ 只有 vid、没有直链时，给一个播放地址兜底（宿主按普通链接处理）
-    if (!vids.length) {
+    if (!vids.length && !liveSkipped) {
       var vm = /data-vid\s*=\s*["'](wxv_[0-9A-Za-z]+)["']/.exec(html) || /"vid"\s*:\s*"(wxv_[0-9A-Za-z]+)"/.exec(html);
       if (vm) {
         var playUrl = 'https://mp.weixin.qq.com/mp/videoplayer?action=get_mp_video_play_url&preview=0&vid=' + vm[1];
@@ -323,6 +348,7 @@
     if (usedSrcFallback) notices.push('部分图只有 img src（没有 data-src），可能是压缩图');
     if (coverPushed) notices.push('封面图已排在第 1 张');
     if (vids.length) notices.push('内嵌视频直链带 dis_t 时效签名，过期需重新解析');
+    if (liveSkipped) notices.push(liveSkipped + ' 段实况视频已随对应图片作为动态照片输出，未重复列为视频');
     if (!media.some(function (it3) { return it3.kind === 'video'; })) notices.push('视频号/小程序卡片无法解析，只取图文');
 
     finish({

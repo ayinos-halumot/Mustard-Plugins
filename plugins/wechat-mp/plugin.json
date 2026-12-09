@@ -1,7 +1,7 @@
 {
   "id": "wechat-mp",
   "name": "微信公众号",
-  "version": 3,
+  "version": 4,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
