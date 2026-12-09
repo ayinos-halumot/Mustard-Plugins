@@ -6,7 +6,9 @@
   "minApp": "2.0.0",
   "type": "drive",
   "description": "夸克网盘：分享链接列文件（sharepage/token + detail）与免转存取直链（file/download），登录态用宿主 session 里的 Cookie（__pus/__puus）",
-  "match": ["^https?://(pan|drive)\\.quark\\.cn/s/"],
+  "match": [
+    "^https?://(pan|drive)\\.quark\\.cn/s/"
+  ],
   "permissions": [
     "request",
     "request:*.quark.cn",
@@ -18,7 +20,12 @@
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.12-a038f7b798 Safari/537.36 Channel/pckk_other_ch",
   "login": {
     "url": "https://pan.quark.cn/?fr=pc&platform=pc",
-    "domains": ["quark.cn"],
+    "domains": [
+      "quark.cn"
+    ],
+    "cookieDomains": [
+      "quark.cn"
+    ],
     "fresh": false
   },
   "timeoutSec": 40

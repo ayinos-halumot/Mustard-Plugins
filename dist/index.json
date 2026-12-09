@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T10:47:36.668Z",
+  "generatedAt": "2026-12-09T13:53:07.557Z",
   "plugins": [
     {
       "id": "bilibili",
@@ -43,7 +43,7 @@
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "夸克网盘：分享链接列文件（sharepage/token + detail）与免转存取直链（file/download），登录态用宿主 session 里的 Cookie（__pus/__puus）",
-      "sha256": "7977b704c7ff46dfb16b0cb6c5f87ac81c8fcf8ddee5229ad41c1304e10a0a78",
+      "sha256": "3009287350fc7e37d80c25648b712c0f3fb49c30e3202af9cbaf6b4fab890c00",
       "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/quark-v1.mustard"
     },
     {
@@ -87,7 +87,7 @@
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "迅雷网盘：分享链接列文件（匿名可读）+ 转存到临时目录取直链；需要宿主提供 access_token 与 X-Device-Id，captcha 签名缺省时降级为 NEED_HOST_FP",
-      "sha256": "7c858a0251ceeeb0cf258d3f73f57233bf08f8c741e3869e1c717497f2cb65f0",
+      "sha256": "419fd4b4cf2e1a0cdf23ff41c0346ef6e37ae7fed3962447ceaeba4666bd516e",
       "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xunlei-v1.mustard"
     }
   ]

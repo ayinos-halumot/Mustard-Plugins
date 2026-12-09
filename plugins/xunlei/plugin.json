@@ -6,7 +6,9 @@
   "minApp": "2.0.0",
   "type": "drive",
   "description": "迅雷网盘：分享链接列文件（匿名可读）+ 转存到临时目录取直链；需要宿主提供 access_token 与 X-Device-Id，captcha 签名缺省时降级为 NEED_HOST_FP",
-  "match": ["^https?://pan\\.xunlei\\.com/s/"],
+  "match": [
+    "^https?://pan\\.xunlei\\.com/s/"
+  ],
   "permissions": [
     "request",
     "request:*.xunlei.com",
@@ -16,9 +18,15 @@
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
   "login": {
-    "url": "https://pan.xunlei.com/",
-    "domains": ["xunlei.com"],
-    "fresh": false
+    "url": "https://pan.xunlei.com/login",
+    "domains": [
+      "xunlei.com"
+    ],
+    "fresh": false,
+    "ua": "desktop",
+    "cookieDomains": [
+      "xunlei.com"
+    ]
   },
   "timeoutSec": 40
 }
