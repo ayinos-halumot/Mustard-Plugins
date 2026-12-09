@@ -1,11 +1,11 @@
 {
   "id": "xiaohongshu",
   "name": "小红书",
-  "version": 2,
+  "version": 3,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "小红书：笔记图集取去水印原图、视频按 h265→h264 取最高码率、支持实况照片",
+  "description": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片",
   "author": "Mustard",
   "match": [
     "^https?://(www\\.)?xiaohongshu\\.com/",
@@ -19,7 +19,7 @@
     "login",
     "download"
   ],
-  "timeoutSec": 50,
+  "timeoutSec": 60,
   "login": {
     "url": "https://www.xiaohongshu.com/login",
     "domains": ["xiaohongshu.com", "www.xiaohongshu.com", "edith.xiaohongshu.com"],

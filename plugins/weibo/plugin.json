@@ -1,11 +1,11 @@
 {
   "id": "weibo",
   "name": "微博",
-  "version": 2,
+  "version": 3,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "微博：九宫格图取最大可用规格、视频 media_info 直链、视频页兜底捞 mp4",
+  "description": "微博：逐张按真实字节数探测 original/large/orj1080/mw2000 取最大可用原图（orj1080 实测比 original 小 4 倍，不再优先）、视频多字段兜底、视频页兜底捞 mp4",
   "author": "Mustard",
   "match": [
     "^https?://(m\\.|www\\.)?weibo\\.(com|cn)/",
@@ -23,11 +23,11 @@
     "request:*.t.cn",
     "download"
   ],
-  "timeoutSec": 45,
+  "timeoutSec": 60,
   "settings": [
     {
       "key": "maxSpec",
-      "label": "探测最大规格原图（多一次请求，但更清晰）",
+      "label": "逐张探测最大规格原图（每张多一次 HEAD，但能拿到 original）",
       "type": "switch",
       "default": "true"
     },

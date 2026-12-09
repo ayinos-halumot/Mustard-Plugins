@@ -6,10 +6,16 @@
 /**
  * 微博插件（Mustard 插件规范 spec 1.0）
  *
- * 能拿：九宫格图（pics[].large 起点，能探测到 orj1080/mw2000 就用更大的）、
- *      视频直链 page_info.media_info（hd 优先）+ page_pic 封面、视频页兜底捞 mp4
- * 拿不到：付费/仅粉丝可见内容、需要登录的受限微博（接口返回空 data）
- * 降级：图床档位探测失败 → 保留接口给的 large；无 media_info → 试 urls.mp4_*
+ * 实测（2026-12-09，m.weibo.cn 接口 + sinaimg）：
+ *   pics[].large.url 里的档位其实是 mw2000（2000px 重压），不是原图；
+ *   同一 pid 的四档实测字节数：original = large(417423) > mw2000(248814) > orj1080(110884)。
+ *   → 想要「最大可用规格」，必须按真实字节数比较，不能按档位名字排序：
+ *     orj1080 名字像原图，实际是 1080 宽的重编码档。
+ *
+ * 能拿：九宫格图（逐张探测 original/large/orj1080/mw2000 的真实字节数，取最大）、
+ *      视频 media_info 直链（多字段兜底）、视频页兜底捞 mp4、实况照片配套短视频
+ * 拿不到：付费/仅粉丝可见、需要登录的受限微博（接口 data 为空或 errno 非 0）
+ * 降级：探测全失败 → 用接口给的 large（mw2000）；桥不支持 HEAD/Range → 按 original 取
  */
 (async function () {
   'use strict';
@@ -68,36 +74,146 @@
   var IMG_REF = { 'Referer': 'https://weibo.com/', 'User-Agent': UA };
 
   /* ───────────────────── 图床档位 ───────────────────── */
-  // 微博同一 pid 换档位只改路径段：orj1080(原图) > mw2000 > large > bmiddle
-  var SPEC_RE = /\/(orj1080|mw2000|large|bmiddle|thumbnail|thumb150|square|wap\d+)\//;
-  function specUrl(u, spec) {
-    if (!SPEC_RE.test(u)) return u;
-    return u.replace(SPEC_RE, '/' + spec + '/');
+  // 同一 pid 换档位只改路径里那一段；档位名不代表画质，真实排序见文件头实测注释
+  var SPEC_RE = /\/(orj1080|orj360|mw2000|large|bmiddle|thumbnail|thumb150|square|wap\d+)\//;
+  // 按「可能最大」的优先顺序探测；original 与 large 在微博是同一个文件，命中即停
+  var SPEC_ORDER = ['original', 'large', 'orj1080', 'mw2000'];
+
+  function headerOf(headers, name) {
+    if (!headers) return '';
+    var lower = String(name).toLowerCase();
+    for (var k in headers) {
+      if (!Object.prototype.hasOwnProperty.call(headers, k)) continue;
+      if (String(k).toLowerCase() === lower) return String(headers[k]);
+    }
+    return '';
   }
 
-  /** 只发 HEAD：能连上、2xx/3xx 就算这档存在；桥不支持时返回 null（未知） */
-  async function headOk(u) {
+  /** 取这张图的真实字节数：先 HEAD（拿 content-length），不成再 Range 1 字节（拿 content-range）。
+   *  返回 null 表示这个档不存在（404/403）或桥不给头（未知，按存在处理由调用方决定）。 */
+  async function sizeOf(u) {
+    var r;
     try {
-      var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: IMG_REF, timeoutSec: 8 });
-      var s = r.status || 0;
-      if (!s) return null;
-      return s >= 200 && s < 400;
-    } catch (e) {
-      return null;
-    }
+      r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: IMG_REF, timeoutSec: 10 });
+      var st = r.status || 0;
+      if (st >= 400) return { ok: false, size: 0 };
+      if (st >= 200 && st < 400) {
+        var cl = headerOf(r.headers, 'content-length');
+        if (cl) return { ok: true, size: Number(cl) || 0 };
+      }
+    } catch (e) { /* 退到 Range */ }
+
+    try {
+      var h = {};
+      for (var k in IMG_REF) if (Object.prototype.hasOwnProperty.call(IMG_REF, k)) h[k] = IMG_REF[k];
+      h['Range'] = 'bytes=0-0';
+      r = await mustard.request({ url: u, method: 'GET', as: 'text', headers: h, timeoutSec: 10 });
+      var s2 = r.status || 0;
+      if (s2 >= 400) return { ok: false, size: 0 };
+      var cr = headerOf(r.headers, 'content-range') || headerOf(r.headers, 'Content-Range');
+      var m = /\/(\d+)\s*$/.exec(cr);
+      if (m) return { ok: true, size: Number(m[1]) };
+      var ct = headerOf(r.headers, 'content-type');
+      if (ct && !/^image\//i.test(ct)) return { ok: false, size: 0 };
+      var cl2 = headerOf(r.headers, 'content-length');
+      if (cl2 && s2 === 200) return { ok: true, size: Number(cl2) };
+      if (s2 === 200 || s2 === 206) return { ok: true, size: 0 };  // 存在但不知大小
+    } catch (e) { /* 未知 */ }
+    return { ok: null, size: 0 };   // 探测不可用
   }
 
-  // 用一个样本探一次，决定整批的档位（每张都探太慢，HTTP HEAD 也是要钱的）
-  async function decideSpec(sample, maxSpecOn) {
-    var m = SPEC_RE.exec(sample || '');
-    if (!maxSpecOn) return { spec: (m && m[1]) || '', quality: (m && m[1]) || 'unknown', degraded: false };
-    var chain = ['orj1080', 'mw2000', 'large'];
-    for (var i = 0; i < chain.length; i++) {
-      var ok = await headOk(specUrl(sample, chain[i]));
-      if (ok === true) return { spec: chain[i], quality: chain[i], degraded: chain[i] !== 'orj1080' };
-      if (ok === null) return { spec: chain[i], quality: chain[i], degraded: true, unknown: true };
+  function pidOf(pic) {
+    if (!pic) return '';
+    if (pic.pid) return String(pic.pid);
+    var u = (pic.large && pic.large.url) || pic.url || '';
+    var m = /\/([0-9A-Za-z]+)\.(jpg|jpeg|png|gif|webp)$/i.exec(String(u).split('?')[0]);
+    return m ? m[1] : '';
+  }
+  function extOf(pic) {
+    var u = (pic && ((pic.large && pic.large.url) || pic.url)) || '';
+    var m = /\.(jpg|jpeg|png|gif|webp)(?:$|\?)/i.exec(String(u));
+    return m ? m[1].toLowerCase() : 'jpg';
+  }
+  function hostOf(pic) {
+    var u = (pic && ((pic.large && pic.large.url) || pic.url)) || '';
+    var m = /^https?:\/\/([^\/]+)\//i.exec(u);
+    return m ? m[1] : 'wx3.sinaimg.cn';
+  }
+  function specUrl(pid, spec, ext, host) {
+    return 'https://' + (host || 'wx3.sinaimg.cn') + '/' + spec + '/' + pid + '.' + ext;
+  }
+
+  /** 单张图：按真实字节数挑最大档；命中 original/large 立即返回（两者同文件） */
+  async function pickImage(pic) {
+    var pid = pidOf(pic);
+    var ext = extOf(pic);
+    var host = hostOf(pic);
+    var fallback = ((pic.large && pic.large.url) || pic.url || '').replace(/^http:\/\//i, 'https://');
+    if (!pid) return { url: fallback, quality: '接口档', degraded: true, unknown: true };
+
+    var best = null, probeUnknown = false;
+    for (var i = 0; i < SPEC_ORDER.length; i++) {
+      var spec = SPEC_ORDER[i];
+      var u = specUrl(pid, spec, ext, host);
+      var r = await sizeOf(u);
+      if (r.ok === null) { probeUnknown = true; break; }
+      if (!r.ok) continue;
+      if (!best || r.size > best.size) best = { spec: spec, size: r.size, url: u };
+      if (spec === 'original' || spec === 'large') break;   // 原始档，不用再比
     }
-    return { spec: (m && m[1]) || '', quality: (m && m[1]) || 'unknown', degraded: true };
+    if (best) {
+      return {
+        url: best.url,
+        quality: best.spec === 'original' || best.spec === 'large' ? '原图' : best.spec,
+        spec: best.spec,
+        bytes: best.size,
+        degraded: !(best.spec === 'original' || best.spec === 'large')
+      };
+    }
+    return { url: fallback, quality: probeUnknown ? '接口档（探测不可用）' : '接口档', degraded: true, unknown: probeUnknown };
+  }
+
+  /** 并发 3 逐张探测，保持原顺序 */
+  async function pickAll(pics, on) {
+    var out = new Array(pics.length);
+    var cursor = 0;
+    async function worker() {
+      while (cursor < pics.length) {
+        var i = cursor++;
+        out[i] = await pickImage(pics[i]);
+      }
+    }
+    var n = Math.min(3, pics.length);
+    var ws = [];
+    for (var i = 0; i < n; i++) ws.push(worker());
+    await Promise.all(ws);
+    return out;
+  }
+
+  /* ───────────────────── 视频字段兜底 ───────────────────── */
+  function pickVideo(d) {
+    var pi = d.page_info || {};
+    var mi = pi.media_info || {};
+    var urls = pi.urls || {};
+    // 按画质优先顺序排列候选：hd 流 → 720p → hd mp4 → 265 → sd → ld
+    var cands = [
+      { u: mi.stream_url_hd, q: 'hd' },
+      { u: mi.mp4_720p_mp4, q: '720p' },
+      { u: mi.mp4_hd_mp4, q: 'hd' },
+      { u: mi.h265_mp4_url, q: 'h265' },
+      { u: urls.mp4_720p, q: '720p' },
+      { u: urls.mp4_hd, q: 'hd' },
+      { u: mi.stream_url, q: 'sd' },
+      { u: mi.mp4_sd_mp4, q: 'sd' },
+      { u: urls.mp4_ld, q: 'ld' },
+      { u: mi.mp4_ld_mp4, q: 'ld' },
+      { u: d.stream_url, q: 'sd' }
+    ];
+    for (var i = 0; i < cands.length; i++) {
+      var u = cands[i].u;
+      if (u && typeof u === 'string') return { url: u, quality: cands[i].q };
+    }
+    return null;
   }
 
   /* ───────────────────── 主流程 ───────────────────── */
@@ -110,9 +226,9 @@
     if (/t\.cn\//.test(target)) {
       var head = await mustard.request({ url: target, as: 'text', headers: { 'User-Agent': UA }, timeoutSec: 15 });
       var hb = head.body || '';
-      var sm = /(?:status|detail)\/([A-Za-z0-9]{6,})/.exec(hb) ||
+      var sm = /(?:status|detail)\/([0-9A-Za-z]{6,})/.exec(hb) ||
         /"id"\s*:\s*"?(\d{15,20})/.exec(hb) ||
-        /weibo\.(?:com|cn)\/\d+\/([A-Za-z0-9]{6,})/.exec(hb);
+        /weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]{6,})/.exec(hb);
       if (sm) target = 'https://m.weibo.cn/status/' + sm[1];
     }
 
@@ -120,10 +236,11 @@
     if (/video\.weibo\.com|h5\.video\.weibo\.com/.test(target)) {
       var page = await mustard.request({ url: target, as: 'text', headers: { 'User-Agent': UA }, timeoutSec: 20 });
       var pb = page.body || '';
-      var mp4s = (pb.match(/https?:\\?\/\\?\/[^"'\s\\]+\.mp4[^"'\s\\]*/g) || []);
-      var m3u8 = (pb.match(/https?:\\?\/\\?\/[^"'\s\\]+\.m3u8[^"'\s\\]*/g) || []);
-      var list = mp4s.concat(m3u8).map(function (x) { return x.replace(/\\\//g, '/').replace(/&amp;/g, '&'); })
-        .filter(function (x, i, a) { return a.indexOf(x) === i; });
+      var mp4s = (pb.match(/https?:(?:\\?\/){2}[^"'\s\\]+\.mp4[^"'\s\\]*/g) || []);
+      var m3u8 = (pb.match(/https?:(?:\\?\/){2}[^"'\s\\]+\.m3u8[^"'\s\\]*/g) || []);
+      var list = mp4s.concat(m3u8).map(function (x) {
+        return x.replace(/\\\//g, '/').replace(/&amp;/g, '&');
+      }).filter(function (x, i, a) { return a.indexOf(x) === i; });
       if (!list.length) { fail('UNSUPPORTED', '这个视频页没找到直链（可能需要登录）'); return; }
       var t0 = ((pb.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '微博视频').replace(/\s+/g, ' ').trim();
       finish({
@@ -143,8 +260,8 @@
     }
 
     /* ③ 取 status JSON */
-    var idm = /(?:status|detail)\/([A-Za-z0-9]+)/.exec(target) ||
-      /weibo\.(?:com|cn)\/\d+\/([A-Za-z0-9]+)/.exec(target);
+    var idm = /(?:status|detail)\/([0-9A-Za-z]+)/.exec(target) ||
+      /weibo\.(?:com|cn)\/\d+\/([0-9A-Za-z]+)/.exec(target);
     if (!idm) { fail('PARSE_FAILED', '识别不出微博 ID（支持 status / detail / tv / 视频页链接）'); return; }
     var id = idm[1];
 
@@ -178,7 +295,7 @@
     /* ④ 转发且外层无媒体时取原博 */
     var includeRetweet = (await setting('includeRetweet', 'true')) !== 'false';
     var usedRetweet = false;
-    var hasMedia = (d.pics && d.pics.length) || (d.page_info && d.page_info.media_info);
+    var hasMedia = (d.pics && d.pics.length) || (d.pic_ids && d.pic_ids.length) || (d.page_info && (d.page_info.media_info || d.page_info.urls));
     if (!hasMedia && includeRetweet && d.retweeted_status) { d = d.retweeted_status; usedRetweet = true; }
 
     var text = (d.text || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
@@ -187,23 +304,27 @@
     var user = d.user || {};
     var media = [];
 
-    /* ⑤ 图片 */
-    var pics = d.pics || [];
+    /* ⑤ 图片：pics[] 优先，缺了用 pic_ids 拼（接口有时只给 pic_ids） */
+    var pics = (d.pics && d.pics.length) ? d.pics : (d.pic_ids || []).map(function (pid) { return { pid: pid }; });
     var maxSpecOn = (await setting('maxSpec', 'true')) !== 'false';
-    var specInfo = null;
+    var picked = [];
     if (pics.length) {
-      var firstBase = (pics[0].large && pics[0].large.url) || pics[0].url || '';
-      specInfo = await decideSpec(firstBase, maxSpecOn);
+      if (maxSpecOn) picked = await pickAll(pics);
+      else picked = pics.map(function (p) {
+        return { url: (p.large && p.large.url) || p.url || '', quality: '接口档（已关闭最大规格探测）', spec: 'large', degraded: true };
+      });
     }
+    var degradedImgs = 0;
     for (var i = 0; i < pics.length; i++) {
       var p = pics[i];
-      var base = (p.large && p.large.url) || p.url || '';
-      if (!base) continue;
-      var url = specInfo && specInfo.spec ? specUrl(base, specInfo.spec) : base;
+      var pick = picked[i] || {};
+      var url = pick.url || '';
+      if (!url) continue;
+      if (pick.degraded) degradedImgs++;
       var item = {
         url: url,
         kind: 'image',
-        quality: specInfo ? specInfo.quality : 'unknown',
+        quality: pick.quality || 'unknown',
         index: i + 1,
         total: pics.length,
         headers: IMG_REF
@@ -214,23 +335,16 @@
     }
 
     /* ⑥ 视频 */
-    var pi = d.page_info || {};
-    var mi = pi.media_info || {};
-    var vurl = mi.stream_url_hd || mi.stream_url || '';
-    var isHd = !!mi.stream_url_hd;
-    if (!vurl && pi.urls) {
-      vurl = pi.urls.mp4_720p || pi.urls.mp4_hd || pi.urls.mp4_ld || '';
-      isHd = !!pi.urls.mp4_720p;
-    }
-    if (vurl) {
-      var poster = '';
-      if (d.page_pic) poster = d.page_pic.url || (d.page_pic.pid ? 'https://wx1.sinaimg.cn/large/' + d.page_pic.pid + '.jpg' : '');
+    var v = pickVideo(d);
+    var poster = '';
+    if (d.page_pic) poster = d.page_pic.url || (d.page_pic.pid ? 'https://wx1.sinaimg.cn/large/' + d.page_pic.pid + '.jpg' : '');
+    if (v) {
       media.push({
-        url: vurl,
+        url: v.url,
         kind: 'video',
-        quality: isHd ? 'hd' : 'sd',
+        quality: v.quality,
         thumbnail: poster,
-        isHls: /\.m3u8/.test(vurl),
+        isHls: /\.m3u8/.test(v.url),
         headers: IMG_REF
       });
     }
@@ -249,14 +363,13 @@
     /* ⑦ 降级说明 */
     var notices = [];
     if (usedRetweet) notices.push('外层微博没有媒体，已取转发的原博内容');
-    if (!maxSpecOn) notices.push('已关闭「探测最大规格」，用的是接口给的 large');
-    if (specInfo && specInfo.degraded) {
-      notices.push(specInfo.unknown
-        ? '图床档位没探成功（HEAD 不可用？），按接口档位 ' + specInfo.quality + ' 取'
-        : '图床只探到 ' + specInfo.quality + '，没取到 orj1080 原图');
-    }
+    if (!maxSpecOn) notices.push('已关闭「探测最大规格」，用的是接口给的 large（实际是 mw2000）');
+    var probeFailed = maxSpecOn && picked.length && picked.every(function (x) { return x.unknown; });
+    if (probeFailed) notices.push('图床探测不可用（HEAD/Range 都不通），按接口档取');
+    else if (maxSpecOn && degradedImgs) notices.push(degradedImgs + '/' + pics.length + ' 张图没探到 original，已退到该图最大可用档');
+    else if (maxSpecOn && pics.length) notices.push(pics.length + ' 张图均已取到 original 原图档');
     if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');
-    if (media.some(function (x) { return x.kind === 'video'; }) && !isHd) notices.push('视频只有标清直链（接口没给 hd）');
+    if (v && (v.quality === 'sd' || v.quality === 'ld')) notices.push('视频只拿到 ' + v.quality + ' 档（接口没给 hd）');
 
     finish({
       ok: true,

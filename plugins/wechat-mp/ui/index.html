@@ -6,9 +6,16 @@
 /**
  * 公众号文章插件（Mustard 插件规范 spec 1.0）
  *
- * 能拿：正文图片（data-src 的 /0 原图规格）、图片消息型文章的 cdn_url、封面、内嵌 mpvideo
+ * 能拿：正文图片（data-src / data-original / data-oversubscription-url / src，
+ *      统一折算成 /0 原图规格）、图片消息型文章的 cdn_url 与实况、封面、内嵌 mpvideo
  * 拿不到：视频号/小程序卡片、需在微信内打开的受限文章、已删除文章
- * 降级：拿不到 data-src 时退回 img src（多为压缩图，notice 里说明）
+ *
+ * 实测（2026-12-09）：
+ *  - 同一张图 /640 与 /0 产出不同字节：/640 → 18725 B，/0 → 19889 B（/0 是原图）。
+ *  - /1080 这类不存在的档位直接 HTTP 400 → 换档只能换成 /0，不能乱猜。
+ *  - 数据中心 IP 直连会拿到 17KB 的「安全验证页」（含 secitptpage/verify），
+ *    旧实现只看「长度 < 3000 且含环境异常」，这类页面漏判 → 最后报「没有媒体」。
+ *    现在按页面特征识别，明确报 BLOCKED。
  */
 (async function () {
   'use strict';
@@ -62,34 +69,56 @@
       return String(v);
     } catch (e) { return def; }
   }
-  /** 取 <meta property="…" content="…"> 的 content（属性顺序不固定，按标签整体找） */
+  /** 取 <meta property="…" content="…"> 的 content（属性顺序、引号都可能不同） */
   function metaContent(html, prop) {
     var re = /<meta\b[^>]*>/gi, m;
     while ((m = re.exec(html))) {
       var tag = m[0];
-      if (tag.indexOf('property="' + prop + '"') < 0 && tag.indexOf("property='" + prop + "'") < 0) continue;
+      if (tag.indexOf('"' + prop + '"') < 0 && tag.indexOf("'" + prop + "'") < 0) continue;
       var c = /\bcontent\s*=\s*["']([^"']*)["']/i.exec(tag);
-      if (c) return c[1];
+      if (c) return unescapeHtml(c[1]);
     }
     return '';
+  }
+  function unescapeHtml(s) {
+    return String(s || '')
+      .replace(/&amp;/g, '&')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&#x2f;/gi, '/')
+      .replace(/\\\//g, '/');
   }
 
   var UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
   var REF = 'https://mp.weixin.qq.com/';
 
   /**
-   * 公众号图片规格：路径里那段纯数字（640/750/1080/300/200）是服务端缩放档位，
-   * 换成 /0 才是原图。query（wx_fmt 等）必须原样保留，否则 404。
+   * 公众号图片规格：路径最后一段纯数字（640/750/1080/300/200…）是服务端缩放档位，
+   * 换成 /0 才是原图；query（wx_fmt 等）必须原样保留，否则可能 404。
+   * 注意：不能反着猜别的档位（/1080 → HTTP 400）。
    */
-  var SPEC_SEG = /\/(640|750|1080|300|200)(?=\/|$)/;
   function originalImage(u) {
     if (!u) return '';
     var base = u.split('#')[0];
     var q = '';
     var qi = base.indexOf('?');
     if (qi >= 0) { q = base.slice(qi); base = base.slice(0, qi); }
-    base = base.replace(SPEC_SEG, '/0');
+    var seg = base.substring(base.lastIndexOf('/') + 1);
+    if (/^\d+$/.test(seg)) base = base.slice(0, base.lastIndexOf('/')) + '/0';
     return base + q;
+  }
+  /** 同一张图的身份：忽略协议，去掉最后那段纯数字档位与 query */
+  function imageKey(u) {
+    var base = String(u || '').replace(/^https?:\/\//i, '').split('?')[0].split('#')[0];
+    var seg = base.substring(base.lastIndexOf('/') + 1);
+    if (/^\d+$/.test(seg)) base = base.slice(0, base.lastIndexOf('/'));
+    return base;
+  }
+  function isZeroSpec(u) {
+    var base = String(u || '').split('?')[0];
+    return /\/0$/.test(base);
   }
 
   var target = arg('url');
@@ -109,104 +138,153 @@
     if (status && (status < 200 || status >= 400)) { fail('PARSE_FAILED', '文章打不开（HTTP ' + status + '）'); return; }
 
     var html = res.body || '';
-    // 风控/验证页：只在页面很短且含拦截文案时判定，避免误伤正常长文
-    if (html.length < 3000 && /环境异常|请在微信客户端打开|去验证|访问过于频繁/.test(html)) {
-      fail('BLOCKED', '被微信风控拦截，请稍后重试或换网络');
+    if (!html || html.length < 200) { fail('PARSE_FAILED', '返回内容为空'); return; }
+
+    /* 风控/验证页识别：正文容器不存在 + 出现拦截特征，才判定（避免误伤正常长文） */
+    var hasContent = html.indexOf('js_content') >= 0 || html.indexOf('rich_media_content') >= 0;
+    var blockHit = /secitptpage|wappoc_appmsgcaptcha|环境异常|请在微信客户端打开|去验证|访问过于频繁|参数错误|该内容已被发布者删除/.test(html);
+    if (!hasContent && blockHit) {
+      fail('BLOCKED', /该内容已被发布者删除/.test(html)
+        ? '文章已被删除'
+        : '被微信风控拦截（安全验证页），请在微信内打开一次或稍后换网络重试');
       return;
     }
-    if (!html || html.length < 200) { fail('PARSE_FAILED', '返回内容为空'); return; }
+    if (!hasContent && html.length < 30000) { fail('PARSE_FAILED', '页面里没有正文容器（不是图文文章？）'); return; }
 
     /* ───────── 元信息 ───────── */
     var title = metaContent(html, 'og:title') ||
       (html.match(/id="activity-name"[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] ||
       (html.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '公众号文章';
-    title = title.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+    title = unescapeHtml(title).replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
 
     var author = (html.match(/var\s+nickname\s*=\s*"([^"]*)"/) || [])[1] ||
       (html.match(/id="js_name"[^>]*>([\s\S]*?)</i) || [])[1] || '';
-    author = author.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
+    author = unescapeHtml(author).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
 
     var ctRaw = (html.match(/var\s+ct\s*=\s*"?(\d{10})/) || [])[1] || '';
-    var cover = metaContent(html, 'og:image');
+    var cover = unescapeHtml(metaContent(html, 'og:image'));
 
     /* ───────── 图片收集 ───────── */
     var media = [];
-    var seen = {};
-    var upgradedCount = 0;   // 原本是 /640 之类档位，被改成 /0 的
-    var noSpecCount = 0;     // 路径里没有档位段，无法判断是否原图
+    var order = [];         // 保持出现顺序的 key 列表
+    var byKey = {};         // key → { raw, isOrig, upgraded }
+    var upgradedCount = 0;
+    var noSpecCount = 0;
 
-    function pushImage(u, extra) {
+    function addImage(rawUrl, extra) {
+      var u = unescapeHtml(rawUrl);
       if (!u) return null;
-      var clean = originalImage(u);
-      if (!/qpic\.cn|gtimg\.cn/i.test(clean)) return null;
-      if (seen[clean]) return null;
-      seen[clean] = 1;
-      var hasSpec = SPEC_SEG.test(u.split('?')[0]);
-      var already0 = /\/0(?=\/|$|\?)/.test(u.split('?')[0]);
-      if (hasSpec) upgradedCount++; else if (!already0) noSpecCount++;
-      var item = {
-        url: clean,
-        kind: 'image',
-        quality: (hasSpec || already0) ? '原图' : '默认规格',
-        headers: { 'Referer': REF, 'User-Agent': UA }
-      };
-      if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) item[k] = extra[k];
-      media.push(item);
-      return item;
+      u = u.replace(/^\/\//, 'https://').replace(/^http:\/\//i, 'https://');
+      if (!/^https:\/\//i.test(u)) return null;
+      if (!/qpic\.cn|gtimg\.cn/i.test(u)) return null;
+      var key = imageKey(u);
+      if (!key) return null;
+      var zero = isZeroSpec(u);
+
+      if (byKey[key]) {
+        // 同一张图出现多次：优先保留已经是 /0 的那条
+        if (zero && !byKey[key].isOrig) {
+          byKey[key].raw = u;
+          byKey[key].isOrig = true;
+        }
+        return null;
+      }
+      if (!zero) {
+        if (/\/\d+(\?|$)/.test(u.split('#')[0])) upgradedCount++;
+        else noSpecCount++;
+      }
+      byKey[key] = { raw: u, isOrig: zero, extra: extra || null };
+      order.push(key);
+      return byKey[key];
     }
 
-    // ① 普通图文：正文区域里的 img（data-src / data-original 才是真图，src 常是占位图）
+    // ① 正文区域里的 img：data-src / data-original 是真图，src 常是占位或压缩版
     var body = html;
     var cStart = html.indexOf('id="js_content"');
+    if (cStart < 0) cStart = html.indexOf("id='js_content'");
+    if (cStart < 0) cStart = html.indexOf('js_content');
     if (cStart > 0) body = html.slice(cStart);
-    var re = /<img[^>]+(?:data-src|data-original)="([^"]+)"/gi, m;
-    while ((m = re.exec(body))) pushImage(m[1], null);
 
+    var ATTRS = ['data-src', 'data-original', 'data-backsrc', 'data-oversubscription-url', 'data-before-oversubscription-url', 'src'];
+    var tagRe = /<img\b[^>]*>/gi, tm;
     var usedSrcFallback = false;
-    if (!media.length) {
-      var re2 = /<img[^>]+src="([^"]+)"/gi;
-      while ((m = re2.exec(body))) {
-        if (pushImage(m[1], null)) usedSrcFallback = true;
+    while ((tm = tagRe.exec(body))) {
+      var tag = tm[0];
+      var hitUrl = '';
+      for (var ai = 0; ai < ATTRS.length; ai++) {
+        var am = new RegExp('\\b' + ATTRS[ai].replace(/-/g, '\\-') + '\\s*=\\s*["\']([^"\']+)["\']', 'i').exec(tag);
+        if (am && /qpic\.cn|gtimg\.cn/i.test(am[1])) { hitUrl = am[1]; if (ATTRS[ai] === 'src') usedSrcFallback = true; break; }
       }
+      if (hitUrl) addImage(hitUrl, null);
     }
 
-    // ② 图片消息型文章：正文里没有 img，图片在 JSON 里（cdn_url 是主图，watermark_info 是水印版要排除）
-    var picList = html.match(/"picture_page_info_list"\s*:\s*(\[[\s\S]*?\])\s*,\s*"/);
-    if (picList) {
-      try {
-        var arr = JSON.parse(picList[1]);
-        arr.forEach(function (it) {
-          if (!it) return;
-          var cdn = it.cdn_url || '';
-          var pushed = cdn ? pushImage(cdn, null) : null;
-          if (pushed && it.live_photo) pushed.motionUrl = it.live_photo;
-        });
-      } catch (e) { /* 结构变了就跳过，继续用 ① 的结果 */ }
+    // ② 图片消息型文章：正文没有 img，图片在 JSON 里（cdn_url 是主图，watermark_info 是水印版要排除）
+    var pIdx = html.indexOf('picture_page_info_list');
+    if (pIdx > 0) {
+      var arrStart = html.indexOf('[', pIdx);
+      if (arrStart > 0) {
+        var dep = 0, inStr = false, esc = false, arrEnd = -1;
+        for (var j = arrStart; j < html.length; j++) {
+          var ch = html.charAt(j);
+          if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
+          if (ch === '"') { inStr = true; continue; }
+          if (ch === '[' || ch === '{') dep++;
+          else if (ch === ']' || ch === '}') { dep--; if (dep === 0) { arrEnd = j + 1; break; } }
+        }
+        if (arrEnd > 0) {
+          try {
+            var arr = JSON.parse(html.slice(arrStart, arrEnd));
+            for (var pi = 0; pi < arr.length; pi++) {
+              var it = arr[pi] || {};
+              var cdn = it.cdn_url || it.cdn_url_backup || '';
+              var rec = cdn ? addImage(cdn, null) : null;
+              if (rec && it.live_photo) {
+                var lp = typeof it.live_photo === 'string' ? it.live_photo : (it.live_photo.video_url || it.live_photo.url || '');
+                if (lp) rec.extra = { motionUrl: unescapeHtml(lp) };
+              }
+            }
+          } catch (e) { /* 结构变了就跳过，继续用 ① 的结果 */ }
+        }
+      }
     }
 
     // ③ 封面（默认放最前，便于单独取）
     var includeCover = (await setting('includeCover', 'true')) !== 'false';
     var coverPushed = false;
-    if (includeCover && cover) {
-      var first = pushImage(cover, null);
-      if (first) {
-        // 提到最前，保持“封面是第 1 张”的直觉
-        media.pop();
-        media.unshift(first);
+    if (includeCover && cover && /qpic\.cn|gtimg\.cn/i.test(cover)) {
+      var ck = imageKey(cover);
+      if (ck && !byKey[ck]) {
+        byKey[ck] = { raw: cover, isOrig: isZeroSpec(cover), extra: null };
+        order.unshift(ck);
         coverPushed = true;
       }
     }
 
+    // 组装图片（统一折算 /0）
+    for (var oi = 0; oi < order.length; oi++) {
+      var rec2 = byKey[order[oi]];
+      var finalUrl = originalImage(rec2.raw);
+      var item = {
+        url: finalUrl,
+        kind: 'image',
+        quality: rec2.isOrig ? '原图' : (/\/\d+(\?|$)/.test(rec2.raw) ? '原图（已从缩放档折算）' : '原图（原地址已是 /0）'),
+        headers: { 'Referer': REF, 'User-Agent': UA }
+      };
+      if (rec2.extra && rec2.extra.motionUrl) item.motionUrl = rec2.extra.motionUrl;
+      media.push(item);
+    }
+
     // ④ 内嵌视频：HTML 里可能是转义形态（https:\/\/），先归一化再匹配
-    var normalized = html.replace(/\\\\\//g, '/').replace(/\\\//g, '/');
+    var normalized = unescapeHtml(html);
     var vids = normalized.match(/https?:\/\/mpvideo\.qpic\.cn\/[^"'\s<>]+/g) || [];
-    vids = vids.filter(function (x, i) { return vids.indexOf(x) === i; });
+    vids = vids.map(function (x) { return x.replace(/\\x26/g, '&').replace(/\\u0026/g, '&'); })
+      .filter(function (x, i, a) { return a.indexOf(x) === i; });
+    var seenVid = {};
     vids.forEach(function (x) {
-      var clean = x.replace(/\\x26/g, '&').replace(/&amp;/g, '&');
-      if (seen[clean]) return;
-      seen[clean] = 1;
+      if (seenVid[x]) return;
+      seenVid[x] = 1;
       media.push({
-        url: clean,
+        url: x,
         kind: 'video',
         quality: 'origin',
         thumbnail: cover || '',
@@ -214,22 +292,38 @@
       });
     });
 
+    // ⑤ 只有 vid、没有直链时，给一个播放地址兜底（宿主按普通链接处理）
+    if (!vids.length) {
+      var vm = /data-vid\s*=\s*["'](wxv_[0-9A-Za-z]+)["']/.exec(html) || /"vid"\s*:\s*"(wxv_[0-9A-Za-z]+)"/.exec(html);
+      if (vm) {
+        var playUrl = 'https://mp.weixin.qq.com/mp/videoplayer?action=get_mp_video_play_url&preview=0&vid=' + vm[1];
+        media.push({
+          url: playUrl,
+          kind: 'video',
+          quality: 'playurl',
+          thumbnail: cover || '',
+          headers: { 'Referer': REF, 'User-Agent': UA },
+          isHls: false
+        });
+      }
+    }
+
     if (!media.length) {
       fail('UNSUPPORTED', '文章里没有可下载的图片或视频（可能是纯文字，或需在微信客户端内打开）');
       return;
     }
 
     var total = media.length;
-    media.forEach(function (it, i) { it.index = i + 1; it.total = total; });
+    media.forEach(function (it2, i) { it2.index = i + 1; it2.total = total; });
 
     /* ───────── 降级说明 ───────── */
     var notices = [];
-    if (upgradedCount) notices.push(upgradedCount + ' 张图已从缩放档位换成 /0 原图');
+    if (upgradedCount) notices.push(upgradedCount + ' 张图已从缩放档位折算成 /0 原图');
     if (noSpecCount) notices.push(noSpecCount + ' 张图路径里没有档位段，按原地址取（通常已是原图）');
-    if (usedSrcFallback) notices.push('正文里没有 data-src，退回 img src（可能是压缩图）');
+    if (usedSrcFallback) notices.push('部分图只有 img src（没有 data-src），可能是压缩图');
     if (coverPushed) notices.push('封面图已排在第 1 张');
-    if (vids.length) notices.push('内嵌视频直链是从页面里捞的，若失效需在微信内打开原文');
-    if (!media.some(function (it) { return it.kind === 'video'; })) notices.push('视频号/小程序卡片无法解析，只取图文');
+    if (vids.length) notices.push('内嵌视频直链带 dis_t 时效签名，过期需重新解析');
+    if (!media.some(function (it3) { return it3.kind === 'video'; })) notices.push('视频号/小程序卡片无法解析，只取图文');
 
     finish({
       ok: true,

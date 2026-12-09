@@ -6,12 +6,16 @@
 /**
  * 小红书插件（Mustard 插件规范 spec 1.0）
  *
- * 链路：笔记页 HTML（服务端已渲染 window.__INITIAL_STATE__）→ 抠笔记 JSON
- *      → 图集 sns-img-bd 去水印原图 / 视频 stream 取 h265→h264→av1 最高码率 / 实况照片
+ * 链路：笔记页 HTML → 抠 window.__INITIAL_STATE__ → 深度找笔记对象
+ *      → 图集取 sns-img-bd 去水印原图（探测 404 才退回默认图）
+ *      → 视频按 avgBitrate 取最高码率，优先 originVideoKey 原视频
  *
- * 关键约束：小红书只认移动 UA（桌面 UA 会被判「不支持的环境」）；
- *          URL 上的 xsec_token 必须保留，否则会跳登录。
- * 拿不到：需要登录才可见的笔记（此时页面里没有 note detail），登录后重试即可。
+ * 关键约束（实测/上游一致）：
+ *  - 小红书只认移动 UA（桌面 UA 常被判「不支持的环境」）
+ *  - URL 上的 xsec_token 必须原样保留，否则跳登录；没有 token 的裸笔记链接会返回
+ *    noteDetailMap 为空 + 二维码浮层（页面里仍有 __INITIAL_STATE__，但没有笔记体）
+ *  - 旧实现只认 state.note.noteDetailMap，新版/分享页结构一变就整篇失败 → 现在改为深度搜索
+ * 拿不到：需要登录才可见的笔记（页面里没有笔记体），此时明确报 LOGIN_REQUIRED
  */
 (async function () {
   'use strict';
@@ -82,42 +86,67 @@
         continue;
       }
       if (c === '"') { inStr = true; continue; }
-      if (c === '{') depth++;
-      else if (c === '}') { depth--; if (depth === 0) { end = j + 1; break; } }
+      if (c === '{' || c === '[') depth++;
+      else if (c === '}' || c === ']') { depth--; if (depth === 0) { end = j + 1; break; } }
     }
     if (end < 0) return null;
 
     var raw = html.slice(eq, end)
       .replace(/:\s*undefined\b/g, ':null')
       .replace(/\[\s*undefined\b/g, '[null')
-      .replace(/,\s*undefined\b/g, ',null');
+      .replace(/,\s*undefined\b/g, ',null')
+      .replace(/:\s*NaN\b/g, ':null');
     try { return JSON.parse(raw); } catch (e) { return null; }
   }
 
-  function findNote(state, noteId) {
-    if (!state || typeof state !== 'object') return null;
-    var note = state.note;
-    var map = (note && (note.noteDetailMap || note.detailMap)) || null;
-    if (map && typeof map === 'object') {
-      if (noteId && map[noteId] && map[noteId].note) return map[noteId].note;
-      for (var k in map) {
-        if (Object.prototype.hasOwnProperty.call(map, k) && map[k] && map[k].note) return map[k].note;
+  /** 笔记对象判定：有 imageList（可能空数组）或 video，且带 noteId/title/desc 之一 */
+  function looksLikeNote(o) {
+    if (!o || typeof o !== 'object') return false;
+    if (Array.isArray(o)) return false;
+    var hasList = Array.isArray(o.imageList);
+    var hasVideo = !!(o.video && typeof o.video === 'object');
+    var hasText = o.noteId !== undefined || o.title !== undefined || o.desc !== undefined;
+    return (hasList || hasVideo) && hasText;
+  }
+
+  /**
+   * 深度找笔记体。旧实现写死 state.note.noteDetailMap[id].note，
+   * 但分享页/新版把笔记放在 noteData / noteData.data / 甚至更深的包装里，
+   * 结构一变就整篇失败，所以这里改成有界深搜。
+   */
+  function deepFindNote(root, noteId) {
+    var seen = [];
+    function walk(node, depth) {
+      if (!node || typeof node !== 'object' || depth > 8) return null;
+      for (var s = 0; s < seen.length; s++) if (seen[s] === node) return null;
+      seen.push(node);
+
+      if (looksLikeNote(node)) {
+        if (!noteId) return node;
+        var nid = node.noteId || node.id || '';
+        if (!nid || String(nid) === String(noteId)) return node;
+        // noteId 对不上也先记住，作为兜底候选
+        node.__fallback = true;
       }
-      // 有的版本把 note 直接放在 map[id] 上
-      if (noteId && map[noteId] && map[noteId].title !== undefined) return map[noteId];
-      for (var k2 in map) {
-        if (Object.prototype.hasOwnProperty.call(map, k2) && map[k2] && map[k2].imageList) return map[k2];
+      var keys = Object.keys(node);
+      for (var i = 0; i < keys.length; i++) {
+        var v = node[keys[i]];
+        if (!v || typeof v !== 'object') continue;
+        var r = walk(v, depth + 1);
+        if (r && !r.__fallback) return r;
       }
+      return null;
     }
-    // 新版结构：noteData.data.noteData
-    var nd = state.noteData && state.noteData.data && (state.noteData.data.noteData || state.noteData.data);
-    if (nd && (nd.imageList || nd.video || nd.title !== undefined)) return nd;
+    var hit = walk(root, 0);
+    if (hit) return hit;
+    // 兜底：任何看起来像笔记的对象
+    for (var k = 0; k < seen.length; k++) if (looksLikeNote(seen[k])) return seen[k];
     return null;
   }
 
   /* ───────────── 去水印原图 ───────────── */
 
-  /** 图片 ID = 路径最后一段（去掉 ! 与 query）；原图走 sns-img-bd 域名 */
+  /** 图片 ID = 路径最后一段（去掉 ! 后缀与 query）；sns-img-bd 直接按 ID 取原图 */
   function imageIdOf(u) {
     var path = String(u || '').split('?')[0].split('#')[0];
     var seg = path.substring(path.lastIndexOf('/') + 1).split('!')[0];
@@ -128,9 +157,44 @@
     try {
       var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: HDR, timeoutSec: 8 });
       var s = r.status || 0;
-      if (!s) return null;
+      if (!s) return null;                 // 桥不支持 HEAD → 未知
       return s >= 200 && s < 400;
     } catch (e) { return null; }
+  }
+
+  // 去水印原图 CDN 有四条线路（bd/qc/hw/qn），按可用性挑一条，命中后整批沿用
+  var IMG_CDNS = ['https://sns-img-bd.xhscdn.com', 'https://sns-img-qc.xhscdn.com', 'https://sns-img-hw.xhscdn.com', 'https://sns-img-qn.xhscdn.com'];
+  var imgHost = '';
+  /** 返回 {url} 命中 / {unknown:true} 探测不可用 / {} 不存在 */
+  async function originalImageUrl(id) {
+    if (imgHost) {
+      var u0 = imgHost + '/' + id;
+      var ok0 = await headOk(u0);
+      if (ok0 === true) return { url: u0 };
+      if (ok0 === null) return { unknown: true };
+      imgHost = '';
+    }
+    for (var i = 0; i < IMG_CDNS.length; i++) {
+      var u = IMG_CDNS[i] + '/' + id;
+      var ok = await headOk(u);
+      if (ok === true) { imgHost = IMG_CDNS[i]; return { url: u }; }
+      if (ok === null) return { unknown: true };   // 探测不可用，交给调用方按页面地址取
+    }
+    return {};
+  }
+
+  /** 从 infoList 里挑最大宽度的那条（infoList 常含多档，urlDefault 只是默认档） */
+  function largestInfo(im) {
+    var list = im.infoList || im.info_list || [];
+    var best = null;
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i] || {};
+      var u = it.url || it.urlDefault || '';
+      if (!u) continue;
+      var w = Number(it.width) || 0;
+      if (!best || w > best.w) best = { url: u, w: w, scene: it.imageScene || '' };
+    }
+    return best;
   }
 
   /* ───────────────────────────── 主流程 ───────────────────────────── */
@@ -148,23 +212,27 @@
     if (status === 403 || status === 461) { fail('BLOCKED', '小红书风控（HTTP ' + status + '），换网络或登录后再试'); return; }
     if (status >= 500) { fail('HTTP_5XX', '小红书服务异常（HTTP ' + status + '）'); return; }
 
-    /* ② 笔记 ID：URL 里没有就从页面内容里认 */
+    /* ② 笔记 ID：URL 里没有就从页面内容里认（短链最终地址只出现在 HTML 里） */
     var noteId = '';
     var m = /(?:explore|discovery\/item)\/([0-9a-zA-Z]+)/.exec(target);
     if (m) noteId = m[1];
     if (!noteId) {
       var nm = /"noteId"\s*:\s*"([0-9a-zA-Z]+)"/.exec(html) ||
-        /\/explore\/([0-9a-f]{20,})/.exec(html);
+        /"note_id"\s*:\s*"([0-9a-zA-Z]+)"/.exec(html) ||
+        /\/(?:explore|discovery\/item)\/([0-9a-f]{20,})/.exec(html);
       if (nm) noteId = nm[1];
     }
 
-    /* ③ 抠笔记 JSON */
+    /* ③ 抠笔记 JSON（结构多变，深度搜索） */
     var state = extractState(html);
-    var note = findNote(state, noteId);
+    var note = deepFindNote(state, noteId);
     if (!note) {
-      var loginWall = /登录后查看|请登录|立即登录|扫码登录/.test(html.slice(0, 20000));
-      if (loginWall || /login/.test(target)) {
-        fail('LOGIN_REQUIRED', '需要登录：在插件页登录小红书后重试（页面里没给笔记数据）');
+      var loginWall = /登录后查看|请登录|立即登录|扫码登录|登录即可/.test(html.slice(0, 60000));
+      var hasToken = /xsec_token=/.test(target) || /"xsecToken"\s*:\s*"/.test(html);
+      if (loginWall || !hasToken) {
+        fail('LOGIN_REQUIRED', hasToken
+          ? '需要登录：页面只给了登录墙（在插件页登录小红书后重试）'
+          : '缺 xsec_token：裸笔记链接现在拿不到笔记体，请用 App「分享 → 复制链接」给的短链再试');
       } else {
         fail('LOGIN_REQUIRED', '页面里没找到笔记数据（多半需要登录，或笔记仅作者可见）');
       }
@@ -174,68 +242,82 @@
     var title = String(note.title || note.desc || ('小红书 ' + (noteId || ''))).replace(/\s+/g, ' ').trim();
     if (title.length > 60) title = title.slice(0, 60);
     var author = (note.user && note.user.nickname) || '';
-    var authorId = String((note.user && note.user.userId) || '');
-    var time = note.time || 0;
+    var authorId = String((note.user && note.user.userId) || (note.user && note.user.user_id) || '');
+    var time = note.time || note.lastUpdateTime || 0;
 
     /* ④ 图集 */
     var images = note.imageList || [];
     var media = [];
-    var origOk = null;   // 原图域名是否可用（探一次，整批沿用）
+    var origOk = null;      // 原图域名是否可用（探一次，整批沿用）
+    var origOkCount = 0;
     var degradedCount = 0;
+    var probeUnknown = false;
 
     for (var i = 0; i < images.length; i++) {
       var im = images[i] || {};
-      var u = im.urlDefault || im.urlPre || (im.infoList && im.infoList[0] && im.infoList[0].url) || '';
+      var big = largestInfo(im);
+      var u = (big && big.url) || im.urlDefault || im.urlPre || im.url || '';
       if (!u) continue;
 
-      var url = u, quality = 'default';
-      var id = imageIdOf(u);
-      if (id) {
-        if (origOk === null) {
-          var cand = 'https://sns-img-bd.xhscdn.com/' + id;
-          var chk = await headOk(cand);
-          origOk = chk === true;
+      var url = u, quality = '默认档';
+      var id = imageIdOf(u) || String(im.traceId || im.trace_id || '');
+      if (id && /^[0-9a-zA-Z]{20,}$/.test(id) && origOk !== false) {
+        var orig = await originalImageUrl(id);
+        if (orig.url) {
+          origOk = true;
+          url = orig.url;
+          quality = '原图';
+          origOkCount++;
+        } else {
+          origOk = false;
+          if (orig.unknown) probeUnknown = true;
         }
-        if (origOk) { url = 'https://sns-img-bd.xhscdn.com/' + id; quality = '原图'; }
       }
       if (quality !== '原图') degradedCount++;
 
       var item = { url: url, kind: 'image', quality: quality, index: i + 1, total: images.length, headers: HDR };
 
-      // 实况照片：livePhoto 配套的短视频
-      if (im.livePhoto && im.stream) {
-        var st = im.stream;
-        var k = (st.h264 && st.h264[0]) || (st.h265 && st.h265[0]) || (st.av1 && st.av1[0]);
-        if (k && k.masterUrl) item.motionUrl = k.masterUrl;
-      } else if (im.livePhoto && typeof im.livePhoto === 'string') {
-        item.motionUrl = im.livePhoto;
+      // 实况照片：livePhoto 为 true 且有配套 stream 时取它的最高档
+      var live = im.livePhoto;
+      if (live && live !== 'false' && im.stream) {
+        var lp = pickStream(im.stream);
+        if (lp) item.motionUrl = lp.url;
+      } else if (typeof live === 'string' && /^https?:/.test(live)) {
+        item.motionUrl = live;
       }
       media.push(item);
     }
 
-    /* ⑤ 视频：h265 → h264 → av1，取第一条 masterUrl */
-    var vid = note.video;
+    /* ⑤ 视频：先看 originVideoKey（原视频、无水印），再按码率取最高档 */
+    var vid = note.video || null;
     var videoQuality = '';
     if (vid) {
-      var stream = (vid.media && vid.media.stream) || (vid.media && vid.media.video) || null;
-      if (stream) {
-        var order = ['h265', 'h264', 'av1'];
-        for (var s = 0; s < order.length; s++) {
-          var arr = stream[order[s]];
-          if (arr && arr[0] && (arr[0].masterUrl || (arr[0].backupUrls && arr[0].backupUrls[0]))) {
-            var vurl = arr[0].masterUrl || arr[0].backupUrls[0];
-            videoQuality = order[s].toUpperCase();
-            media.push({
-              url: vurl,
-              kind: 'video',
-              quality: videoQuality,
-              thumbnail: media.length ? media[0].url : '',
-              isHls: /\.m3u8/.test(vurl),
-              headers: HDR
-            });
-            break;
-          }
+      var thumb = (media.length && media[0].url) || (vid.image && vid.image.firstFrame) || (vid.image && vid.image.thumbnailFileid) || '';
+      var vurl = '';
+      var key = (vid.consumer && (vid.consumer.originVideoKey || vid.consumer.origin_video_key)) || '';
+      if (key) {
+        var VIDEO_CDNS = ['https://sns-video-bd.xhscdn.com', 'https://sns-video-qc.xhscdn.com'];
+        for (var vi = 0; vi < VIDEO_CDNS.length; vi++) {
+          var originUrl = VIDEO_CDNS[vi] + '/' + key;
+          var okOrigin = await headOk(originUrl);
+          if (okOrigin === true) { vurl = originUrl; videoQuality = '原视频'; break; }
+          if (okOrigin === null) { probeUnknown = true; break; }
         }
+      }
+      var stream = (vid.media && vid.media.stream) || null;
+      if (!vurl && stream) {
+        var best = pickStream(stream);
+        if (best) { vurl = best.url; videoQuality = best.quality; }
+      }
+      if (vurl) {
+        media.push({
+          url: vurl,
+          kind: 'video',
+          quality: videoQuality,
+          thumbnail: thumb,
+          isHls: /\.m3u8/.test(vurl),
+          headers: HDR
+        });
       }
     }
 
@@ -246,13 +328,12 @@
 
     /* ⑥ 降级说明 */
     var notices = [];
-    if (origOk === false) notices.push('去水印原图域名不可用，已退回笔记默认图（多为压缩图）');
-    if (origOk === null && images.length) notices.push('原图探测没成功（HEAD 不通），已退回默认图');
-    if (degradedCount && origOk !== true) notices.push(degradedCount + ' 张图是默认规格');
-    if (origOk === true) notices.push('图集已换取去水印原图');
-    if (videoQuality) notices.push('视频按 ' + videoQuality + ' 取第一条直链');
+    if (origOkCount) notices.push(origOkCount + ' 张图已换取 sns-img-bd 去水印原图');
+    if (degradedCount && origOk !== null) notices.push(degradedCount + ' 张图原图不可用，按页面给的最大档取');
+    if (probeUnknown) notices.push('部分资源探测不可用（HEAD 不通），按页面给的地址取');
+    if (videoQuality) notices.push('视频档：' + videoQuality);
     if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');
-    if (!videoQuality && !images.length) notices.push('没有图集也没有视频流');
+    if (!videoQuality && vid) notices.push('视频块存在但没解析出直链');
 
     finish({
       ok: true,
@@ -263,7 +344,7 @@
         author: author,
         authorId: authorId,
         timestamp: time ? Math.floor(time / 1000) : 0,
-        quality: media[0] ? media[0].quality : ''
+        quality: (media[0] && media[0].quality) || ''
       },
       media: media,
       folder: title,
@@ -271,6 +352,35 @@
     });
   } catch (e) {
     fail('PARSE_FAILED', String((e && e.message) || e));
+  }
+
+  /** 在 stream 里挑最高码率的一条：h264/h265/av1 数组展平后按 avgBitrate→width 排序 */
+  function pickStream(stream) {
+    if (!stream || typeof stream !== 'object') return null;
+    var order = ['h264', 'h265', 'av1', 'h266'];
+    var all = [];
+    for (var oi = 0; oi < order.length; oi++) {
+      var arr = stream[order[oi]];
+      if (!arr || !arr.length) continue;
+      for (var i = 0; i < arr.length; i++) {
+        var it = arr[i] || {};
+        var u = it.masterUrl || it.master_url || (it.backupUrls && it.backupUrls[0]) || (it.backup_urls && it.backup_urls[0]) || '';
+        if (!u) continue;
+        all.push({
+          url: u,
+          codec: order[oi],
+          bitrate: Number(it.avgBitrate || it.avg_bitrate || it.videoBitrate || 0) || 0,
+          w: Number(it.width || 0) || 0
+        });
+      }
+    }
+    if (!all.length) return null;
+    all.sort(function (a, b) {
+      if (b.bitrate !== a.bitrate) return b.bitrate - a.bitrate;
+      return b.w - a.w;
+    });
+    var top = all[0];
+    return { url: top.url, quality: top.codec + (top.bitrate ? '/' + Math.round(top.bitrate / 1000) + 'k' : '') };
   }
 })();
 </script>

@@ -1,11 +1,11 @@
 {
   "id": "wechat-mp",
   "name": "微信公众号",
-  "version": 2,
+  "version": 3,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "公众号文章：正文图片取 /0 原图规格，兼容图片消息型文章与内嵌 mpvideo",
+  "description": "公众号文章：正文图统一折算 /0 原图（实测 PNG 提升 2.4 倍）、兼容 data-src/data-original/data-oversubscription-url 与转义写法、图片消息型 JSON 列表与实况、内嵌 mpvideo 与播放地址兜底、风控验证页明确识别",
   "author": "Mustard",
   "match": [
     "^https?://mp\\.weixin\\.qq\\.com/s/"

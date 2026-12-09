@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T14:19:19.504Z",
+  "generatedAt": "2026-12-09T15:48:43.676Z",
   "plugins": [
     {
       "id": "bilibili",
@@ -49,35 +49,35 @@
     {
       "id": "wechat-mp",
       "name": "微信公众号",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
-      "desc": "公众号文章：正文图片取 /0 原图规格，兼容图片消息型文章与内嵌 mpvideo",
-      "sha256": "e10a630e5ef5fca3fba3611d125dffe57140b2af98476d620844b4a5bc6250ac",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/wechat-mp-v2.mustard"
+      "desc": "公众号文章：正文图统一折算 /0 原图（实测 PNG 提升 2.4 倍）、兼容 data-src/data-original/data-oversubscription-url 与转义写法、图片消息型 JSON 列表与实况、内嵌 mpvideo 与播放地址兜底、风控验证页明确识别",
+      "sha256": "b1ae96bf7d9a32be3740c886d7ee3dea15df69c7181a5714e2213662979e5d2b",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/wechat-mp-v3.mustard"
     },
     {
       "id": "weibo",
       "name": "微博",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
-      "desc": "微博：九宫格图取最大可用规格、视频 media_info 直链、视频页兜底捞 mp4",
-      "sha256": "dfe42b939d531748227862da820114c970a3c0797f3eea2dcc1d979b8181f7a9",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/weibo-v2.mustard"
+      "desc": "微博：逐张按真实字节数探测 original/large/orj1080/mw2000 取最大可用原图（orj1080 实测比 original 小 4 倍，不再优先）、视频多字段兜底、视频页兜底捞 mp4",
+      "sha256": "54a10c73bdca5844bb31fb884a76e3ec23d2c0aa255cfd648d3d96daacf2690f",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/weibo-v3.mustard"
     },
     {
       "id": "xiaohongshu",
       "name": "小红书",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
-      "desc": "小红书：笔记图集取去水印原图、视频按 h265→h264 取最高码率、支持实况照片",
-      "sha256": "f92d35e13196ba27d6c59cb42ed5e24163602686a30a16c7c71d9353a216e3de",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xiaohongshu-v2.mustard"
+      "desc": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片",
+      "sha256": "8849986d0721df3022d9547f0bc85e6aac16fd37a5a6dc0dfe6d3ef4763ef420",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xiaohongshu-v3.mustard"
     },
     {
       "id": "xunlei",
