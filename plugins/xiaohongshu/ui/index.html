@@ -62,9 +62,70 @@
     finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
   }
 
-  // ★ 小红书只认移动 UA
-  var UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
-  var HDR = { 'Referer': 'https://www.xiaohongshu.com/', 'User-Agent': UA };
+  /* ───────── 登录态 + 请求头（与原版解析器 XhsParser 同口径） ─────────
+   * ★ 这里显式读一次 mustard.session()（宿主返回 {cookie, accountId, label, ...extra}），只为两件事：
+   *   ① 把 Cookie 头明确写在插件自己的请求里。宿主会隐式注入同一份 Cookie（PluginRuntime.doRequest），
+   *      但注入是静默的：账号表里 cookie 为空时，请求会安静地变成匿名请求，插件只看到登录墙，
+   *      报不出真因 —— 用户观感就是「登录是假的」。显式带上 + 下面按 cookie 是否为空区分错误码，
+   *      才能把「插件没拿到登录态」和「登录态无效」分开。
+   *   ② 用 tick 出来的 cookie 空/非空决定失败文案（NO_SESSION vs LOGIN_REQUIRED）。
+   *
+   * ★ UA 必须与原版解析器一致。原版两条路径是 2026-10 实测可用的：
+   *   ① 桌面 Chrome UA 取 /explore/<id>?xsec_token=…（主路径）
+   *   ② iOS UA + XHR 头取 /discovery/item/<id>?xsec_token=…
+   *   原先这里用 Android 移动 UA，实测被小红书分流：未登录时 /explore 用桌面 UA 是
+   *   302 → /login?redirectPath=…，用移动 UA 却是 302 → 站点首页「/」（移动端走的是另一条产品分支），
+   *   根本进不到笔记页那条链路。
+   */
+  var sessionCookie = (function () {
+    try {
+      var s = mustard.session ? mustard.session() : null;
+      if (typeof s === 'string') { try { s = JSON.parse(s); } catch (e) { s = {}; } }
+      if (!s || typeof s !== 'object') return '';
+      return String(s.cookie || '');
+    } catch (e) { return ''; }
+  })();
+
+  // 诊断埋点：只记「有没有 / 几项」，绝不记 Cookie 的值（这行会进 logcat，用户可能贴给别人）
+  try {
+    mustard.log('xhs session.cookie = ' + (sessionCookie ? (sessionCookie.split(';').length + ' 项') : '空'));
+  } catch (e) { /* 忽略 */ }
+
+  var UA_DESKTOP = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  var UA_IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  var ACCEPT = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
+  var XHS_HOME = 'https://www.xiaohongshu.com/';
+
+  /** explore 形态的请求头（对齐 XhsParser.exploreHeaders） */
+  function headersExplore() {
+    var h = { 'User-Agent': UA_DESKTOP, 'accept': ACCEPT, 'Referer': XHS_HOME, 'Accept-Language': 'zh-CN,zh;q=0.9' };
+    if (sessionCookie) h['Cookie'] = sessionCookie;
+    return h;
+  }
+
+  /** discovery 形态的请求头（对齐 XhsParser.discoveryHeaders） */
+  function headersXhr() {
+    var h = {
+      'User-Agent': UA_IPHONE,
+      'accept': ACCEPT,
+      'Referer': XHS_HOME,
+      'origin': 'https://www.xiaohongshu.com',
+      'x-requested-with': 'XMLHttpRequest',
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      'Accept-Language': 'zh-CN,zh;q=0.9'
+    };
+    if (sessionCookie) h['Cookie'] = sessionCookie;
+    return h;
+  }
+
+  /** 取图/取视频的请求头（对齐 XhsParser.mediaHeaders：桌面 UA + Referer + Cookie） */
+  function headersMedia() {
+    var h = { 'User-Agent': UA_DESKTOP, 'Referer': XHS_HOME };
+    if (sessionCookie) h['Cookie'] = sessionCookie;
+    return h;
+  }
 
   // 全局时间预算：9 张图 × 最多 4 条 CDN 线路的 HEAD，最坏会超过宿主 60s 超时 → 到点就停
   var DEADLINE_MS = 35000;
@@ -167,7 +228,7 @@
   async function headOk(u) {
     if (outOfBudget()) return null;
     try {
-      var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: HDR, timeoutSec: PROBE_TIMEOUT_S });
+      var r = await mustard.request({ url: u, method: 'HEAD', as: 'text', headers: headersMedia(), timeoutSec: PROBE_TIMEOUT_S });
       var s = Number(r.status) || 0;
       if (!s) return null;                 // 桥不支持 HEAD → 未知
       if (s === 404 || s === 410) return false;   // 只有 404/410 才算这条线路没有这张图
@@ -222,38 +283,73 @@
   if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
 
   try {
-    /* ① 取页面：短链会被宿主自动跟随 302，落到笔记页，body 就是笔记页 HTML */
-    var page = await mustard.request({ url: target, as: 'text', headers: HDR, timeoutSec: 25 });
-    var html = page.body || '';
-    var status = page.status || 0;
-
-    if (status === 404) { fail('REMOVED', '笔记不存在或已删除'); return; }
-    if (status === 403 || status === 461) { fail('BLOCKED', '小红书风控（HTTP ' + status + '），换网络或登录后再试'); return; }
-    if (status >= 500) { fail('HTTP_5XX', '小红书服务异常（HTTP ' + status + '）'); return; }
-
-    /* ② 笔记 ID：URL 里没有就从页面内容里认（短链最终地址只出现在 HTML 里） */
+    /* ① 取笔记页：按原版解析器的两条形态依次试（见文件头 UA 说明）
+     *    - explore   ：桌面 UA 取 /explore/<id>?xsec_token=…
+     *    - discovery ：iOS UA + XHR 头取 /discovery/item/<id>?xsec_token=…
+     *    目标本身是短链时先用 explore 头打一次（宿主会跟随 302），从落地 HTML 里认出 noteId 后
+     *    再按上面两条形态补打 —— 短链本身不带 noteId，只靠它拿不到 __INITIAL_STATE__ 里的笔记体。 */
+    var query = (function () {
+      var i = target.indexOf('?');
+      return i < 0 ? '' : target.slice(i).replace(/#.*$/, '');
+    })();
     var noteId = '';
     var m = /(?:explore|discovery\/item)\/([0-9a-zA-Z]+)/.exec(target);
     if (m) noteId = m[1];
-    if (!noteId) {
-      var nm = /"noteId"\s*:\s*"([0-9a-zA-Z]+)"/.exec(html) ||
-        /"note_id"\s*:\s*"([0-9a-zA-Z]+)"/.exec(html) ||
-        /\/(?:explore|discovery\/item)\/([0-9a-f]{20,})/.exec(html);
-      if (nm) noteId = nm[1];
+
+    var stages = [];
+    if (noteId) {
+      stages.push({ url: 'https://www.xiaohongshu.com/explore/' + noteId + query, headers: headersExplore() });
+      stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + noteId + query, headers: headersXhr() });
+    } else {
+      stages.push({ url: target, headers: headersExplore() });
     }
 
-    /* ③ 抠笔记 JSON（结构多变，深度搜索） */
-    var state = extractState(html);
-    var note = deepFindNote(state, noteId);
+    var html = '';
+    var status = 0;
+    var note = null;
+    var fatal = '';          // 'REMOVED' / 'BLOCKED:<code>' / 'HTTP_5XX:<code>'
+    for (var si = 0; si < stages.length && !note; si++) {
+      if (outOfBudget()) break;
+      var page = await mustard.request({ url: stages[si].url, as: 'text', headers: stages[si].headers, timeoutSec: 25 });
+      html = (page && page.body) || '';
+      status = Number(page && page.status) || 0;
+      if (status === 404) { fatal = 'REMOVED'; continue; }
+      if (status === 403 || status === 461) { fatal = 'BLOCKED:' + status; continue; }
+      if (status >= 500) { fatal = 'HTTP_5XX:' + status; continue; }
+
+      /* ② 笔记 ID：URL 里没有就从页面内容里认（短链最终地址只出现在 HTML 里） */
+      var idInHtml = noteId || (/"noteId"\s*:\s*"([0-9a-zA-Z]+)"/.exec(html) || [])[1] ||
+        (/"note_id"\s*:\s*"([0-9a-zA-Z]+)"/.exec(html) || [])[1] ||
+        (/\/(?:explore|discovery\/item)\/([0-9a-f]{20,})/.exec(html) || [])[1] || '';
+
+      /* ③ 抠笔记 JSON（结构多变，深度搜索） */
+      note = deepFindNote(extractState(html), idInHtml);
+      if (note) { noteId = idInHtml || note.noteId || ''; break; }
+
+      // 短链第一次没拿到笔记体：认出 noteId 后补打 explore / discovery 两条形态
+      if (!noteId && idInHtml) {
+        noteId = idInHtml;
+        stages.push({ url: 'https://www.xiaohongshu.com/explore/' + idInHtml + query, headers: headersExplore() });
+        stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + idInHtml + query, headers: headersXhr() });
+      }
+    }
+
     if (!note) {
+      if (fatal.indexOf('REMOVED') === 0) { fail('REMOVED', '笔记不存在或已删除（链接可能已失效）'); return; }
+      if (fatal.indexOf('BLOCKED') === 0) {
+        fail('BLOCKED', '小红书风控（HTTP ' + fatal.split(':')[1] + '），换网络或重新登录后再试');
+        return;
+      }
+      if (fatal.indexOf('HTTP_5XX') === 0) { fail('HTTP_5XX', '小红书服务异常（HTTP ' + fatal.split(':')[1] + '）'); return; }
       var loginWall = /登录后查看|请登录|立即登录|扫码登录|登录即可/.test(html.slice(0, 60000));
       var hasToken = /xsec_token=/.test(target) || /"xsecToken"\s*:\s*"/.test(html);
-      if (loginWall || !hasToken) {
-        fail('LOGIN_REQUIRED', hasToken
-          ? '需要登录：页面只给了登录墙（在插件页登录小红书后重试）'
-          : '缺 xsec_token：裸笔记链接现在拿不到笔记体，请用 App「分享 → 复制链接」给的短链再试');
+      if (!sessionCookie) {
+        // ★ 这一档以前会被误报成「需要登录」，用户看到的就是「明明登录了还说没登录」= 假登录
+        fail('NO_SESSION', '插件没拿到登录态（session.cookie 为空）：插件卡片上的登录没写到插件账号，请重新登录后再解析');
+      } else if (!hasToken && !loginWall) {
+        fail('LOGIN_REQUIRED', '缺 xsec_token：裸笔记链接拿不到笔记体，请用 App「分享 → 复制链接」给的短链或带 xsec_token 的链接');
       } else {
-        fail('LOGIN_REQUIRED', '页面里没找到笔记数据（多半需要登录，或笔记仅作者可见）');
+        fail('LOGIN_REQUIRED', '需要登录：Cookie 已随请求发出，但小红书仍只回了登录墙（登录态过期或触发风控，重新登录后再试）');
       }
       return;
     }
@@ -294,7 +390,7 @@
       }
       if (quality !== '原图') degradedCount++;
 
-      var item = { url: url, kind: 'image', quality: quality, index: i + 1, total: images.length, headers: HDR };
+      var item = { url: url, kind: 'image', quality: quality, index: i + 1, total: images.length, headers: headersMedia() };
 
       // 实况照片：livePhoto 为 true 且有配套 stream 时取它的最高档
       var live = im.livePhoto;
@@ -335,7 +431,7 @@
           quality: videoQuality,
           thumbnail: thumb,
           isHls: /\.m3u8/.test(vurl),
-          headers: HDR
+          headers: headersMedia()
         });
       }
     }

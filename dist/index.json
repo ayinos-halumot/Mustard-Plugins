@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-09T16:54:12.365Z",
+  "generatedAt": "2026-12-10T10:41:55.806Z",
   "plugins": [
     {
       "id": "bilibili",
@@ -71,13 +71,13 @@
     {
       "id": "xiaohongshu",
       "name": "小红书",
-      "version": 4,
+      "version": 5,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
-      "desc": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片",
-      "sha256": "1875d846603b3e4df60e103fbb92e416c6e5e9ec0270cedf8054b46cc7d56346",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xiaohongshu-v4.mustard"
+      "desc": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片；v5 起显式读 session().cookie 并按原版解析器同口径请求（桌面 UA explore → iOS UA discovery），cookie 为空时单独报 NO_SESSION 而不是笼统的「需要登录」",
+      "sha256": "f1a95601c60ca99c4dd758f63c36e53d86f0bb423fb55a276935c9032fa33946",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xiaohongshu-v5.mustard"
     },
     {
       "id": "xunlei",

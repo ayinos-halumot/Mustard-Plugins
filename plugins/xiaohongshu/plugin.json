@@ -1,12 +1,13 @@
 {
   "id": "xiaohongshu",
   "name": "小红书",
-  "version": 4,
+  "version": 5,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片",
+  "description": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片；v5 起显式读 session().cookie 并按原版解析器同口径请求（桌面 UA explore → iOS UA discovery），cookie 为空时单独报 NO_SESSION 而不是笼统的「需要登录」",
   "author": "Mustard",
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "match": [
     "^https?://(www\\.)?xiaohongshu\\.com/",
     "^https?://xhslink\\.com/"
