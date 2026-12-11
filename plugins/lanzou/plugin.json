@@ -1,7 +1,7 @@
 {
   "id": "lanzou",
   "name": "蓝奏云",
-  "version": 3,
+  "version": 4,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -138,6 +138,8 @@
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "login": {
+    "mode": "page",
+    "page": "ui/login.html",
     "title": "蓝奏云登录",
     "web": {
       "url": "https://pc.woozooo.com/mydisk.php",

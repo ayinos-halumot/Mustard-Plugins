@@ -1,7 +1,7 @@
 {
   "id": "xunlei",
   "name": "迅雷网盘",
-  "version": 2,
+  "version": 4,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -18,9 +18,17 @@
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
   "login": {
+    "mode": "page",
+    "page": "ui/login.html",
     "title": "迅雷网盘登录",
     "web": {
-      "url": "https://pan.xunlei.com/login"
+      "url": "https://pan.xunlei.com/login",
+      "extract": {
+        "accessToken": "(function(){try{var p='credentials_Xqp0kJBXWhwaTpB6';var s=localStorage.getItem('current_sub');var r=localStorage.getItem(s?p+'@'+s:p);if(!r)return '';var d=JSON.parse(r);if(!d||typeof d!=='object'||Array.isArray(d))return '';if(s&&d.sub&&String(d.sub)!==s)return '';return encodeURIComponent(String(d.access_token||''))}catch(e){return ''}})()",
+        "refreshToken": "(function(){try{var p='credentials_Xqp0kJBXWhwaTpB6';var s=localStorage.getItem('current_sub');var r=localStorage.getItem(s?p+'@'+s:p);if(!r)return '';var d=JSON.parse(r);if(!d||typeof d!=='object'||Array.isArray(d))return '';if(s&&d.sub&&String(d.sub)!==s)return '';return encodeURIComponent(String(d.refresh_token||''))}catch(e){return ''}})()",
+        "deviceId": "(function(){try{var a=document.cookie.split(';');for(var i=0;i<a.length;i++){var s=a[i].trim();if(s.indexOf('deviceid=')!==0)continue;var v=decodeURIComponent(s.slice(9));return encodeURIComponent((v.indexOf('.')>-1&&v.length>32)?v.split('.')[1].slice(0,32):v)}return ''}catch(e){return ''}})()",
+        "captchaToken": "(function(){try{var c=JSON.parse(localStorage.getItem('captcha_Xqp0kJBXWhwaTpB6')||'{}');if(c&&c.token&&Date.parse(c.expires_at)>Date.now())return encodeURIComponent(String(c.token));return ''}catch(e){return ''}})()"
+      }
     },
     "fresh": false,
     "ua": "desktop",

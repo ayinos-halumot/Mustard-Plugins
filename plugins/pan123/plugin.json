@@ -1,7 +1,7 @@
 {
   "id": "pan123",
   "name": "123 云盘",
-  "version": 2,
+  "version": 3,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -25,6 +25,27 @@
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
   "login": {
     "title": "123 云盘登录",
+    "accountLabel": "手机号 / 邮箱",
+    "api": "https://user.123pan.cn/api/user/sign_in",
+    "method": "POST",
+    "contentType": "json",
+    "body": {
+      "passport": "{account}",
+      "password": "{password}"
+    },
+    "headers": {
+      "platform": "web",
+      "app-version": "132",
+      "Origin": "https://user.123pan.cn",
+      "Referer": "https://user.123pan.cn/"
+    },
+    "success": {
+      "path": "code",
+      "equals": "200"
+    },
+    "extraFrom": {
+      "token": "data.token"
+    },
     "web": {
       "url": "https://yun.123pan.cn/",
       "extract": {

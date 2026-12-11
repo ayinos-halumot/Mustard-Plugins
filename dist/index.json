@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-11T08:23:08.640Z",
+  "generatedAt": "2026-12-11T10:06:04.839Z",
   "plugins": [
     {
       "id": "acfun",
@@ -82,24 +82,24 @@
     {
       "id": "guangya",
       "name": "光鸭云盘",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "光鸭云盘：分享链接匿名列文件（share_access_token + share_page_files_list），分享取直链（get_share_download_url）；分享者关闭免登录下载（业务码 207）时需登录态转存，插件报 NEED_LOGIN",
-      "sha256": "74d4a92cf6e457665ed4beb1d3dda2d5cb78d686d1c2a92ee0a54483a572c259",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/guangya-v2.mustard"
+      "sha256": "883b832f86ab8ce22777b7918775070b5e24e3d35c8afaab52bed223f23a9835",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/guangya-v3.mustard"
     },
     {
       "id": "ilanzou",
       "name": "蓝奏云优享版",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "蓝奏云优享版：匿名分享列目录（apix /unproved/share/list，timestamp 为 AES-128-ECB 签名）+ 匿名取直链（/unproved/file/redirect 302）；409 风控页与原版一样只重放一次，不做自动过验；账号 appToken 从宿主 session 读，插件不做转存",
-      "sha256": "0fbbf4eec6f4a6fb93dfc1dff0df4551c8f3e90a438873e25bbd3663caaac72d",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/ilanzou-v2.mustard"
+      "sha256": "2b2176653bf0de49efba66022aa69ae5a21c5fa6183fdef58ff3f99a5608c62e",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/ilanzou-v3.mustard"
     },
     {
       "id": "instagram",
@@ -126,13 +126,13 @@
     {
       "id": "lanzou",
       "name": "蓝奏云",
-      "version": 3,
+      "version": 4,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "蓝奏云：落地页正则解析（iframe 下载页 / 同名 PHP 端点 ?file=N / var sign / data:{action:downprocess}），文件夹走 filemoreajax.php 分页（t/k 是随机变量名，须按 data 对象的变量引用解析；越界页回 zt=4 即列表结束），取链后探测下载节点：acw_sc__v2 人机校验按固定位置重排 + 掩码异或算出 Cookie 回放，遇「验证并下载」再提交 ajax.php 换终址。permissions 的域族与 LanzouConstants.HOST_REGEX 一一对应",
-      "sha256": "93d2825527a2278515447bbb0ef11b3412fa3f414054d59b3782a5f07ddb7c0f",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/lanzou-v3.mustard"
+      "sha256": "ebb257105a53a7b844eb61e403079a50c1d6f4027104b94a12d7e7160fc10a5f",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/lanzou-v4.mustard"
     },
     {
       "id": "pan115",
@@ -148,13 +148,13 @@
     {
       "id": "pan123",
       "name": "123 云盘",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "123 云盘：分享链接 → 文件列表（匿名 /b/api/share/get）与 CDN 直链（/b/api/share/download/info，需登录 Bearer + auth-key/auth-value 签名，设备标识 loginuuid 持久复用）",
-      "sha256": "6f5528ced7d19bb2047e79676a545e453e1162642e5087478c84f4f641cd40cd",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pan123-v2.mustard"
+      "sha256": "ea3a599b516060e1c306920d441714463f8a7445bd10f5543652f087cd2c72fb",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pan123-v3.mustard"
     },
     {
       "id": "pixiv",
@@ -236,13 +236,13 @@
     {
       "id": "xunlei",
       "name": "迅雷网盘",
-      "version": 2,
+      "version": 4,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "迅雷网盘：分享链接列文件（匿名可读）+ 转存到临时目录取直链；需要宿主提供 access_token 与 X-Device-Id，captcha 签名缺省时降级为 NEED_HOST_FP",
-      "sha256": "39e2a0b4e3876a27df54b217f0d71079592cd2cfcdc1b9bfff712b50ea573afe",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xunlei-v2.mustard"
+      "sha256": "448da789853110949faf1b2cd35adee0721ac842683dc8007b42ce69de777b42",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xunlei-v4.mustard"
     }
   ]
 }

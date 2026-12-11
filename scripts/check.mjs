@@ -94,10 +94,14 @@ function checkOne(id) {
     const mode = String(lg.mode || 'generic').trim().toLowerCase();
     const webUrl = (lg.web && lg.web.url) || lg.url || '';
     const smsApi = (lg.sms && lg.sms.api) || '';
-    if (!['generic', 'web', 'cookie'].includes(mode)) {
-      err(id, `login.mode 非法：${mode}（可选 generic / web / cookie）`);
+    if (!['generic', 'web', 'cookie', 'page'].includes(mode)) {
+      err(id, `login.mode 非法：${mode}（可选 generic / web / cookie / page）`);
     }
-    if (mode !== 'cookie' && !webUrl && !lg.api && !smsApi) {
+    if (mode === 'page') {
+      if (!lg.page) err(id, 'login.mode=page 时必须声明 login.page');
+      else if (!fs.existsSync(path.join(dir, lg.page))) err(id, `login.page 指向的文件不存在：${lg.page}`);
+    }
+    if (mode !== 'cookie' && mode !== 'page' && !webUrl && !lg.api && !smsApi) {
       err(id, '声明了 login 但没有登录入口（mode≠cookie 时至少要 web.url / url / api / sms.api 之一）');
     }
     if (lg.web && lg.web.requiredCookies !== undefined && !Array.isArray(lg.web.requiredCookies)) {

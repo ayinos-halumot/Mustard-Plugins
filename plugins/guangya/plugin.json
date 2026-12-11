@@ -1,7 +1,7 @@
 {
   "id": "guangya",
   "name": "光鸭云盘",
-  "version": 2,
+  "version": 3,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -19,6 +19,33 @@
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "login": {
     "title": "光鸭云盘登录",
+    "accountLabel": "账号（手机号 / 邮箱 / 用户名）",
+    "api": "https://account.guangyapan.com/v1/auth/signin",
+    "method": "POST",
+    "contentType": "json",
+    "body": {
+      "client_id": "aMe-8VSlkrbQXpUR",
+      "username": "{account}",
+      "password": "{password}"
+    },
+    "headers": {
+      "X-Client-Id": "aMe-8VSlkrbQXpUR",
+      "X-Client-Version": "0.0.1",
+      "X-Protocol-Version": "301",
+      "X-Sdk-Version": "9.1.3",
+      "Origin": "https://www.guangyapan.com",
+      "Referer": "https://www.guangyapan.com/",
+      "Accept-Language": "zh-CN"
+    },
+    "success": {
+      "path": "code",
+      "equals": "0"
+    },
+    "extraFrom": {
+      "accessToken": "data.access_token",
+      "access_token": "access_token",
+      "refreshToken": "data.refresh_token"
+    },
     "web": {
       "url": "https://www.guangyapan.com/"
     },

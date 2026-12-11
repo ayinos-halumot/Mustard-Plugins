@@ -1,0 +1,665 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>迅雷网盘登录</title>
+<style>
+  :root {
+    --bg: #111318;
+    --surface-1: #1d2024;
+    --surface-2: #33353a;
+    --text: #e2e2e9;
+    --text-2: #c4c6d0;
+    --outline: #8e9099;
+    --primary: #aac7ff;
+    --on-primary: #0a305f;
+    --error: #ffb4ab;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  .page {
+    width: 100%;
+    max-width: 480px;
+    margin: 0 auto;
+    padding: 24px 24px calc(24px + env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+  }
+  .head h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: .2px; }
+  .head .sub { margin: 6px 0 0; font-size: 14px; color: var(--text-2); }
+  .segmented { display: flex; gap: 4px; margin: 16px 0 4px; padding: 4px; background: var(--surface-1); border-radius: 999px; }
+  .seg {
+    flex: 1; height: 40px; border: 0; border-radius: 999px; background: transparent;
+    color: var(--text-2); font: inherit; font-size: 14px; font-weight: 600; cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .seg.on { background: var(--surface-2); color: var(--text); }
+  .panel { display: flex; flex-direction: column; }
+  .field { position: relative; display: block; margin-top: 20px; }
+  .field > span {
+    position: absolute; left: 12px; top: -8px; padding: 0 6px;
+    background: var(--bg); color: var(--text-2); font-size: 12px; line-height: 16px;
+  }
+  .field input {
+    width: 100%; height: 56px; padding: 0 16px; border-radius: 16px;
+    border: 1px solid var(--outline); background: transparent; color: var(--text);
+    font: inherit; font-size: 16px; outline: none;
+  }
+  .field input:focus { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+  .field input:disabled { opacity: .6; }
+  .row { display: flex; align-items: flex-end; gap: 8px; }
+  .row .field { flex: 1; }
+  .send {
+    height: 56px; padding: 0 16px; border-radius: 16px; border: 1px solid var(--outline);
+    background: transparent; color: var(--primary); font: inherit; font-size: 14px; font-weight: 600;
+    white-space: nowrap; cursor: pointer;
+  }
+  .send:disabled { color: var(--text-2); opacity: .6; }
+  .primary {
+    width: 100%; height: 48px; margin-top: 20px; border: 0; border-radius: 999px;
+    background: var(--primary); color: var(--on-primary); font: inherit; font-size: 15px; font-weight: 600;
+    cursor: pointer; -webkit-tap-highlight-color: transparent;
+  }
+  .primary:disabled { opacity: .38; }
+  .msg {
+    margin-top: 16px; padding: 10px 12px; border-radius: 12px; font-size: 13px;
+    background: rgba(255, 180, 171, .12); border: 1px solid rgba(255, 180, 171, .35); color: var(--error);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.ok { background: rgba(170, 199, 255, .12); border-color: rgba(170, 199, 255, .35); color: var(--primary); }
+  .hint { margin: 12px 0 0; font-size: 12px; color: var(--text-2); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="head">
+    <h1>迅雷网盘</h1>
+    <p class="sub" id="subtitle">用迅雷账号登录，登录态保存在宿主里</p>
+  </header>
+
+  <div class="segmented" role="tablist" aria-label="登录方式">
+    <button class="seg on" id="tab-pwd" type="button" role="tab" aria-selected="true">账号密码</button>
+    <button class="seg" id="tab-sms" type="button" role="tab" aria-selected="false">短信登录</button>
+  </div>
+
+  <section class="panel" id="panel-pwd">
+    <label class="field">
+      <span>手机号 / 邮箱 / 迅雷 ID</span>
+      <input id="pwd-account" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" enterkeyhint="next">
+    </label>
+    <label class="field">
+      <span>密码</span>
+      <input id="pwd-password" type="password" autocomplete="current-password" enterkeyhint="go">
+    </label>
+    <button class="primary" id="pwd-submit" type="button">登录</button>
+    <p class="hint">迅雷首次登录一般会要求短信验证，本页会自动接到短信步骤并继续。</p>
+  </section>
+
+  <section class="panel hidden" id="panel-sms">
+    <label class="field">
+      <span>手机号</span>
+      <input id="sms-mobile" type="tel" inputmode="numeric" autocomplete="tel" enterkeyhint="next">
+    </label>
+    <div class="row">
+      <label class="field">
+        <span>短信验证码</span>
+        <input id="sms-code" type="text" inputmode="numeric" autocomplete="one-time-code" enterkeyhint="go">
+      </label>
+      <button class="send" id="sms-send" type="button">获取验证码</button>
+    </div>
+    <button class="primary" id="sms-submit" type="button">验证并登录</button>
+    <p class="hint">验证码 5 分钟内有效；没收到就等倒计时结束后重发。</p>
+  </section>
+
+  <div class="msg hidden" id="msg" role="status" aria-live="polite"></div>
+</main>
+
+<script>
+/*
+ * 迅雷网盘登录页（宿主 login.mode="page"）。
+ *
+ * 流程与依据（原版 YunX 源码，全部照抄，未自行发明字段）：
+ *   1) 账号密码：POST {AUTH}/xluser.core.login/v3/login
+ *      —— XunleiApi.kt:183-207（body 见 baseLoginBody:447-466；UA 固定 android-ok-http-client/xl-acc-sdk/version-5.1.3.513006）
+ *   2) 发短信：  POST {AUTH}/xluser.core.login/v3/sendsms  —— XunleiApi.kt:210-231
+ *   3) 短信登录：POST {AUTH}/xluser.core.login/v3/smslogin  —— XunleiApi.kt:233-256
+ *   4) 响应解析：XunleiApi.kt:423-443（errorCode=0 或 error=success 即成功；error=review_panel / errorCode=1007 / 有 verifyType 表示要短信验证）
+ *   5) 验证码盾：POST {AUTH}/v1/shield/captcha/init —— XunleiApi.kt:141-180，签名算法 XunleiApi.kt:1186-1198（10 层 md5，前缀 "1."）
+ *   6) 换 token：POST {AUTH}/v1/auth/signin/token     —— XunleiApi.kt:271-300（signin_token = 上一步的 sessionID）
+ * 端点常量：XunleiConstants.kt:86/89/92/95；设备指纹兜底值：XunleiConstants.kt:72/75/78。
+ *
+ * 口令只存在于本页内存变量里：不写 localStorage、不进 console.log、提交完成后离开输入框即清空。
+ */
+(function () {
+  'use strict';
+
+  // ---------- 常量（XunleiConstants.kt） ----------
+  var AUTH = 'https://xluser-ssl.xunlei.com';
+  var URL_LOGIN = AUTH + '/xluser.core.login/v3/login';           // :86
+  var URL_SENDSMS = AUTH + '/xluser.core.login/v3/sendsms';       // :89
+  var URL_SMSLOGIN = AUTH + '/xluser.core.login/v3/smslogin';     // :92
+  var URL_CAPTCHA = AUTH + '/v1/shield/captcha/init';             // :83
+  var URL_TOKEN = AUTH + '/v1/auth/signin/token';                 // :95
+
+  var APP_CLIENT_ID = 'Xp6vsxz_7IYVw2BB';                      // :37
+  var APP_CLIENT_SECRET = 'Xp6vsy4tN9toTVdMSpomVdXpRmES';                  // :38
+  var APP_CLIENT_VERSION = '8.31.0.9726';                         // :41
+  var APP_PACKAGE_NAME = 'com.xunlei.downloadprovider';           // :42
+  var APP_UA = 'ANDROID-com.xunlei.downloadprovider/8.31.0.9726 netWorkType/5G appid/40 ' +
+    'deviceName/Xiaomi_M2004j7ac deviceModel/M2004J7AC OSVersion/12 protocolVersion/301 ' +
+    'platformVersion/10 sdkVersion/512000 Oauth2Client/0.9 (Linux 4_14_186-perf-gddfs8vbb238b) (JAVA 0)'; // :59-62
+
+  // 设备指纹：一律用官方兜底值，不伪造随机值（XunleiConstants.kt:67-78）
+  var DEVICE_ID = '78a70629a2b17d0b4302317ffa94807a';             // :72
+  var PEER_ID = '92df4c42e0926ff55f1c605ebe4c3754';               // :75
+  var DEVICE_SIGN = 'div101.78a70629a2b17d0b4302317ffa94807a31491e163e795b39e798ed33ae58858b'; // :78
+
+  // 10 条盐，顺序敏感（XunleiConstants.kt:45-56）
+  var CAPTCHA_SALTS = [
+    '9uJNVj/wLmdwKrJaVj/omlQ',
+    'Oz64Lp0GigmChHMf/6TNfxx7O9PyopcczMsnf',
+    'Eb+L7Ce+Ej48u',
+    'jKY0',
+    'ASr0zCl6v8W4aidjPK5KHd1Lq3t+vBFf41dqv5+fnOd',
+    'wQlozdg6r1qxh0eRmt3QgNXOvSZO6q/GXK',
+    'gmirk+ciAvIgA/cxUUCema47jr/YToixTT+Q6O',
+    '5IiCoM9B1/788ntB',
+    'P07JH0h6qoM6TSUAK2aL9T5s2QBVeY9JWvalf',
+    '+oK0AN'
+  ];
+
+  var UA_LOGIN = 'android-ok-http-client/xl-acc-sdk/version-5.1.3.513006';   // XunleiApi.kt:199
+  var UA_SMS = 'android-ok-http-client/xl-acc-sdk/version-5.0.12.512000';   // XunleiApi.kt:218/241
+  var MOBILE_RE = /^1\d{10}$/;
+
+  // ---------- DOM ----------
+  var $ = function (id) { return document.getElementById(id); };
+  var elMsg = $('msg');
+  var elSub = $('subtitle');
+  var tabPwd = $('tab-pwd'), tabSms = $('tab-sms');
+  var panelPwd = $('panel-pwd'), panelSms = $('panel-sms');
+  var accInput = $('pwd-account'), pwdInput = $('pwd-password'), pwdSubmit = $('pwd-submit');
+  var mobInput = $('sms-mobile'), codeInput = $('sms-code'), smsSend = $('sms-send'), smsSubmit = $('sms-submit');
+
+  var busy = false;
+  var smsState = { creditkey: '', token: '', cooldown: 0, timer: 0 };
+
+  // ---------- 小工具 ----------
+  function showMsg(text, ok) {
+    elMsg.textContent = text;
+    elMsg.className = ok ? 'msg ok' : 'msg';
+  }
+  function clearMsg() { elMsg.className = 'msg hidden'; elMsg.textContent = ''; }
+  function setBusy(on) {
+    busy = on;
+    pwdSubmit.disabled = on;
+    smsSubmit.disabled = on;
+    pwdSubmit.textContent = on ? '登录中…' : '登录';
+    smsSubmit.textContent = on ? '登录中…' : '验证并登录';
+  }
+  function hostError(message) {
+    var e = new Error(message);
+    e.host = true;
+    return e;
+  }
+  function textOf(res) {
+    var b = res && res.body;
+    if (b === null || b === undefined) return '';
+    if (typeof b === 'string') return b;
+    try { return JSON.stringify(b); } catch (e) { return String(b); }
+  }
+  function jsonOf(res) {
+    if (res && res.body && typeof res.body === 'object') return res.body;
+    var text = textOf(res);
+    try { return JSON.parse(text); } catch (e) { return null; }
+  }
+
+  /** 统一请求：宿主没注入 / 网络失败都转成可读中文 */
+  async function request(opts) {
+    if (!window.mustard || typeof window.mustard.request !== 'function') {
+      throw hostError('宿主没有注入 mustard.request：登录页需要宿主支持 login.mode="page"（请更新宿主或改用网页登录）');
+    }
+    var res;
+    try {
+      res = await window.mustard.request(opts);
+    } catch (e) {
+      throw new Error('网络请求失败：' + ((e && e.message) || '请检查网络后重试'));
+    }
+    if (res && res.__error) {
+      throw new Error('网络请求失败（' + res.__error + '）' + (res.message ? '：' + res.message : ''));
+    }
+    if (!res || typeof res !== 'object') throw new Error('宿主 request 返回为空，登录无法继续');
+    return res;
+  }
+
+  // ---------- MD5（验证码盾签名用；纯 JS，不依赖 crypto.subtle） ----------
+  function utf8Bytes(str) {
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        var c2 = str.charCodeAt(++i);
+        var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return out;
+  }
+  function wordsToHex(words) {
+    var out = '';
+    for (var i = 0; i < words.length; i++) {
+      for (var j = 0; j < 4; j++) {
+        var b = (words[i] >>> (8 * j)) & 0xff;
+        out += (b < 16 ? '0' : '') + b.toString(16);
+      }
+    }
+    return out;
+  }
+  function md5(input) {
+    var bytes = typeof input === 'string' ? utf8Bytes(input) : input;
+    var bitLen = bytes.length * 8;
+    var padded = bytes.slice(0);
+    padded.push(0x80);
+    while (padded.length % 64 !== 56) padded.push(0);
+    for (var i = 0; i < 4; i++) padded.push((bitLen >>> (8 * i)) & 0xff);
+    for (i = 4; i < 8; i++) padded.push(0);
+
+    var a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    var S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+    var K = [];
+    for (i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+
+    for (var off = 0; off < padded.length; off += 64) {
+      var M = [];
+      for (i = 0; i < 16; i++) {
+        M[i] = (padded[off + 4 * i] | (padded[off + 4 * i + 1] << 8) |
+          (padded[off + 4 * i + 2] << 16) | (padded[off + 4 * i + 3] << 24)) >>> 0;
+      }
+      var A = a0, B = b0, C = c0, D = d0;
+      for (i = 0; i < 64; i++) {
+        var F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        F = (F + A + K[i] + M[g]) >>> 0;
+        A = D; D = C; C = B;
+        B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    return wordsToHex([a0, b0, c0, d0]);
+  }
+
+  /** captcha_sign：raw = client_id + client_version + package + deviceId + ts，再 10 层 md5(raw + salt)，前缀 "1." */
+  function captchaSign(tsMs) {
+    var h = APP_CLIENT_ID + APP_CLIENT_VERSION + APP_PACKAGE_NAME + DEVICE_ID + tsMs;
+    for (var i = 0; i < CAPTCHA_SALTS.length; i++) h = md5(h + CAPTCHA_SALTS[i]);
+    return '1.' + h;
+  }
+
+  // ---------- 接口 ----------
+  function baseLoginBody(clientVersion, sdkVersion, creditkey) {
+    return {
+      protocolVersion: '301',
+      sequenceNo: String(Math.floor(10000000 + Math.random() * 89999999)),
+      platformVersion: '10',
+      isCompressed: '0',
+      appid: '40',
+      clientVersion: clientVersion,
+      peerID: PEER_ID,
+      appName: 'ANDROID-com.xunlei.downloadprovider',
+      sdkVersion: sdkVersion,
+      devicesign: DEVICE_SIGN,
+      netWorkType: 'WIFI',
+      providerName: 'NONE',
+      deviceModel: 'M2004J7AC',
+      deviceName: 'Xiaomi_M2004j7ac',
+      OSVersion: '12',
+      creditkey: creditkey || '',
+      hl: 'zh-CN'
+    };
+  }
+
+  function parseLoginResponse(json) {
+    if (!json) throw new Error('账号接口返回的不是 JSON，可能被人机校验拦截，请稍后重试');
+    var errorCode = json.errorCode === undefined || json.errorCode === null ? '' : String(json.errorCode);
+    if (errorCode === '0' || json.error === 'success') {
+      return {
+        ok: true,
+        sessionId: json.sessionID || '',
+        userID: json.userID || '',
+        nickname: json.nickName || '',
+        needSms: false,
+        message: ''
+      };
+    }
+    var verifyType = json.verifyType === undefined || json.verifyType === null ? '' : String(json.verifyType);
+    var needSms = json.error === 'review_panel' || errorCode === '1007' || verifyType !== '';
+    return {
+      ok: false,
+      needSms: needSms,
+      reviewUrl: json.reviewurl || json.reviewUrl || '',
+      creditkey: json.creditkey || '',
+      token: json.token || '',
+      message: json.errorDesc || json.error_description || json.error || ('登录失败（错误码 ' + (errorCode || '未知') + '）')
+    };
+  }
+
+  async function loginWithPassword(account, password) {
+    var body = baseLoginBody('25.0.5.25', '513006', '');
+    body.userName = account;
+    body.passWord = password;
+    body.verifyKey = '';
+    body.verifyCode = '';
+    body.isMd5Pwd = '0';
+    var res = await request({
+      url: URL_LOGIN,
+      method: 'POST',
+      headers: { 'User-Agent': UA_LOGIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var json = jsonOf(res);
+    if (!json) {
+      if (res.status >= 400) throw new Error('登录请求被拒绝（HTTP ' + res.status + '），可能触发了风控，请稍后重试');
+      throw new Error('账号接口返回无法解析，可能被人机校验拦截，请稍后重试');
+    }
+    return parseLoginResponse(json);
+  }
+
+  async function sendSms(mobile) {
+    var body = baseLoginBody(APP_CLIENT_VERSION, '231500', '');
+    body.mobile = mobile;
+    body.register = '0';
+    var res = await request({
+      url: URL_SENDSMS,
+      method: 'POST',
+      headers: { 'User-Agent': UA_SMS, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var json = jsonOf(res);
+    if (!json) throw new Error('发送验证码失败：接口返回无法解析（HTTP ' + res.status + '）');
+    if (String(json.errorCode || '') !== '0' && json.error !== 'success') {
+      throw new Error(json.errorDesc || json.error_description || '发送验证码失败：' + (json.error || '未知原因'));
+    }
+    smsState.creditkey = json.creditkey || '';
+    smsState.token = json.token || '';
+    return json;
+  }
+
+  async function smsLogin(mobile, code) {
+    var body = baseLoginBody(APP_CLIENT_VERSION, '231500', smsState.creditkey);
+    body.mobile = mobile;
+    body.smsCode = code;
+    body.token = smsState.token;
+    body.register = '0';
+    var res = await request({
+      url: URL_SMSLOGIN,
+      method: 'POST',
+      headers: { 'User-Agent': UA_SMS, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var json = jsonOf(res);
+    if (!json) throw new Error('短信登录接口返回无法解析（HTTP ' + res.status + '）');
+    return parseLoginResponse(json);
+  }
+
+  /** 验证码盾初始化；失败不阻塞主流程（与原版一致：拿不到就空着继续换 token） */
+  async function initCaptcha(username, userId) {
+    var ts = String(Date.now());
+    var body = {
+      action: 'POST:/auth/signin/token',
+      captcha_token: '',
+      client_id: APP_CLIENT_ID,
+      device_id: DEVICE_ID,
+      meta: {
+        username: username,
+        client_version: APP_CLIENT_VERSION,
+        package_name: APP_PACKAGE_NAME,
+        timestamp: ts,
+        captcha_sign: captchaSign(ts),
+        user_id: userId || ''
+      },
+      redirect_uri: 'xlaccsdk01://xunlei.com/callback?state=harbor'
+    };
+    try {
+      var res = await request({
+        url: URL_CAPTCHA,
+        method: 'POST',
+        headers: {
+          'User-Agent': APP_UA,
+          'Accept': 'application/json;charset=UTF-8',
+          'Content-Type': 'application/json',
+          'X-Client-Id': APP_CLIENT_ID,
+          'X-Device-Id': DEVICE_ID,
+          'X-Client-Version': APP_CLIENT_VERSION
+        },
+        body: JSON.stringify(body)
+      });
+      var json = jsonOf(res) || {};
+      return json.captcha_token || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  async function exchangeToken(sessionId, captchaToken) {
+    var headers = {
+      'User-Agent': APP_UA,
+      'Accept': 'application/json;charset=UTF-8',
+      'Content-Type': 'application/json',
+      'X-Client-Id': APP_CLIENT_ID,
+      'X-Device-Id': DEVICE_ID,
+      'X-Client-Version': APP_CLIENT_VERSION
+    };
+    if (captchaToken) headers['X-Captcha-Token'] = captchaToken;   // 原版只在非空时带（XunleiApi.kt:292-293）
+    var res = await request({
+      url: URL_TOKEN,
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({
+        client_id: APP_CLIENT_ID,
+        client_secret: APP_CLIENT_SECRET,
+        provider: 'access_end_point_token',
+        signin_token: sessionId
+      })
+    });
+    var json = jsonOf(res) || {};
+    var at = json.access_token || json.accessToken || '';
+    var rt = json.refresh_token || json.refreshToken || '';
+    if (!at) {
+      var tip = json.error_description || json.error || json.message || '';
+      throw new Error('换取登录凭证失败：' + (tip || ('HTTP ' + res.status)));
+    }
+    return { accessToken: at, refreshToken: rt };
+  }
+
+  /** 成功后统一出口：先给宿主 access_token + 设备号（见 XunleiConstants.kt:72 与插件 index.html 的 session 取值键名） */
+  async function finish(step, username) {
+    if (!step.sessionId) throw new Error('登录通过但没有拿到会话 ID，请重试');
+    var captchaToken = await initCaptcha(username, step.userID);
+    var tokens = await exchangeToken(step.sessionId, captchaToken);
+    var extra = {
+      token: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      deviceId: DEVICE_ID
+    };
+    if (captchaToken) extra.captchaToken = captchaToken;
+    if (step.nickname) extra.nickname = step.nickname;
+    if (!window.mustard || typeof window.mustard.loginDone !== 'function') {
+      throw hostError('宿主没有注入 mustard.loginDone，登录结果无法回传');
+    }
+    showMsg('登录成功，正在返回…', true);
+    await window.mustard.loginDone({ ok: true, extra: extra });
+  }
+
+  // ---------- 交互 ----------
+  function switchTab(which) {
+    var pwd = which !== 'sms';
+    tabPwd.className = pwd ? 'seg on' : 'seg';
+    tabSms.className = pwd ? 'seg' : 'seg on';
+    tabPwd.setAttribute('aria-selected', pwd ? 'true' : 'false');
+    tabSms.setAttribute('aria-selected', pwd ? 'false' : 'true');
+    panelPwd.className = pwd ? 'panel' : 'panel hidden';
+    panelSms.className = pwd ? 'panel hidden' : 'panel';
+    clearMsg();
+  }
+
+  function startCooldown() {
+    smsState.cooldown = 60;
+    smsSend.disabled = true;
+    smsSend.textContent = smsState.cooldown + 's 后重发';
+    clearInterval(smsState.timer);
+    smsState.timer = setInterval(function () {
+      smsState.cooldown -= 1;
+      if (smsState.cooldown <= 0) {
+        clearInterval(smsState.timer);
+        smsSend.disabled = false;
+        smsSend.textContent = '获取验证码';
+      } else {
+        smsSend.textContent = smsState.cooldown + 's 后重发';
+      }
+    }, 1000);
+  }
+
+  async function doPasswordLogin() {
+    if (busy) return;
+    var account = accInput.value.trim();
+    var password = pwdInput.value;
+    if (!account) { showMsg('请先填手机号 / 邮箱 / 迅雷 ID'); return; }
+    if (!password) { showMsg('请先填密码'); return; }
+    clearMsg();
+    setBusy(true);
+    try {
+      var step = await loginWithPassword(account, password);
+      if (step.ok) {
+        pwdInput.value = '';
+        await finish(step, account);
+        return;
+      }
+      if (step.needSms) {
+        // 首登必过短信：优先用响应自带 creditkey/token，没有就自己发一次（XunleiApi.kt:1238-1252 解析 reviewurl）
+        if (!MOBILE_RE.test(account)) {
+          pwdInput.value = '';
+          throw new Error('这个账号需要短信验证，但它不是手机号；请切到「短信登录」用手机号完成验证');
+        }
+        pwdInput.value = '';
+        smsState.creditkey = step.creditkey || '';
+        smsState.token = step.token || '';
+        var rv = parseReviewUrl(step.reviewUrl);
+        if (rv.creditkey) smsState.creditkey = rv.creditkey;
+        if (rv.token) smsState.token = rv.token;
+        if (!smsState.creditkey || !smsState.token) {
+          await sendSms(account);
+        }
+        mobInput.value = account;
+        switchTab('sms');
+        startCooldown();
+        showMsg('账号密码已通过，请填手机收到的验证码');
+        return;
+      }
+      throw new Error(step.message || '登录失败');
+    } catch (e) {
+      showMsg(readable(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function doSendSms() {
+    if (busy) return;
+    var mobile = mobInput.value.trim();
+    if (!MOBILE_RE.test(mobile)) { showMsg('请填 11 位手机号'); return; }
+    clearMsg();
+    smsSend.disabled = true;
+    try {
+      await sendSms(mobile);
+      startCooldown();
+      showMsg('验证码已发送，请查看短信', true);
+    } catch (e) {
+      smsSend.disabled = false;
+      showMsg(readable(e));
+    }
+  }
+
+  async function doSmsLogin() {
+    if (busy) return;
+    var mobile = mobInput.value.trim();
+    var code = codeInput.value.trim();
+    if (!MOBILE_RE.test(mobile)) { showMsg('请填 11 位手机号'); return; }
+    if (!code) { showMsg('请填短信验证码'); return; }
+    clearMsg();
+    setBusy(true);
+    try {
+      var step = await smsLogin(mobile, code);
+      if (!step.ok) throw new Error(step.message || '短信验证没有通过，请确认验证码是否最新');
+      codeInput.value = '';
+      await finish(step, mobile);
+    } catch (e) {
+      showMsg(readable(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function parseReviewUrl(url) {
+    var out = {};
+    if (!url) return out;
+    var q = String(url).split('?')[1] || '';
+    q.split('&').forEach(function (pair) {
+      if (!pair) return;
+      var i = pair.indexOf('=');
+      var k = i < 0 ? pair : pair.slice(0, i);
+      var v = i < 0 ? '' : pair.slice(i + 1);
+      try { out[decodeURIComponent(k)] = decodeURIComponent(v); } catch (e) { out[k] = v; }
+    });
+    return out;
+  }
+
+  /** 把接口/风控错误翻成中文：能读就原样透出，读不出按状态给提示 */
+  function readable(e) {
+    if (!e) return '登录失败，请重试';
+    if (e.host) return e.message;
+    var m = e.message || String(e);
+    if (/shield|安全风险|风控|risk/i.test(m)) return '触发风控：' + m + '（换个网络或稍后再试，也可以直接用短信登录）';
+    if (/Failed to fetch|NetworkError|timeout|ETIMEDOUT|E_CONNECT/i.test(m)) return '网络请求失败：请检查网络后重试';
+    return m;
+  }
+
+  tabPwd.addEventListener('click', function () { switchTab('pwd'); });
+  tabSms.addEventListener('click', function () { switchTab('sms'); });
+  pwdSubmit.addEventListener('click', doPasswordLogin);
+  pwdInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') doPasswordLogin(); });
+  smsSubmit.addEventListener('click', doSmsLogin);
+  codeInput.addEventListener('keydown', function (e) { if (e.key === 'Enter') doSmsLogin(); });
+  smsSend.addEventListener('click', doSendSms);
+  mobInput.addEventListener('input', function () { mobInput.value = mobInput.value.replace(/\D/g, '').slice(0, 11); });
+  codeInput.addEventListener('input', function () { codeInput.value = codeInput.value.replace(/\D/g, '').slice(0, 8); });
+
+  if (!window.mustard || typeof window.mustard.request !== 'function') {
+    showMsg('宿主没有注入登录页接口（mustard.request）。请更新宿主，或改用「网页登录」入口。');
+  } else if (window.mustard.kv) {
+    // 设备号固定，记一份方便宿主/排查（不涉及密码）
+    try {
+      var p = window.mustard.kv.set('xunlei_device_id', DEVICE_ID);
+      if (p && typeof p.catch === 'function') p.catch(function () {});
+    } catch (e) { /* 存不下不影响登录 */ }
+  }
+})();
+</script>
+</body>
+</html>

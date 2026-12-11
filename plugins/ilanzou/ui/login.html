@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>蓝奏云优享版登录</title>
+<style>
+  :root {
+    --bg: #111318;
+    --surface-1: #1d2024;
+    --surface-2: #33353a;
+    --text: #e2e2e9;
+    --text-2: #c4c6d0;
+    --outline: #8e9099;
+    --primary: #aac7ff;
+    --on-primary: #0a305f;
+    --error: #ffb4ab;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  .page {
+    width: 100%;
+    max-width: 480px;
+    margin: 0 auto;
+    padding: 24px 24px calc(24px + env(safe-area-inset-bottom));
+    display: flex;
+    flex-direction: column;
+  }
+  .head h1 { margin: 0; font-size: 24px; font-weight: 600; letter-spacing: .2px; }
+  .head .sub { margin: 6px 0 0; font-size: 14px; color: var(--text-2); }
+  .field { position: relative; display: block; margin-top: 24px; }
+  .field > span {
+    position: absolute; left: 12px; top: -8px; padding: 0 6px;
+    background: var(--bg); color: var(--text-2); font-size: 12px; line-height: 16px;
+  }
+  .field input {
+    width: 100%; height: 56px; padding: 0 16px; border-radius: 16px;
+    border: 1px solid var(--outline); background: transparent; color: var(--text);
+    font: inherit; font-size: 16px; outline: none;
+  }
+  .field input:focus { border-color: var(--primary); box-shadow: inset 0 0 0 1px var(--primary); }
+  .field input:disabled { opacity: .6; }
+  .primary {
+    width: 100%; height: 48px; margin-top: 24px; border: 0; border-radius: 999px;
+    background: var(--primary); color: var(--on-primary); font: inherit; font-size: 15px; font-weight: 600;
+    cursor: pointer; -webkit-tap-highlight-color: transparent;
+  }
+  .primary:disabled { opacity: .38; }
+  .msg {
+    margin-top: 16px; padding: 10px 12px; border-radius: 12px; font-size: 13px;
+    background: rgba(255, 180, 171, .12); border: 1px solid rgba(255, 180, 171, .35); color: var(--error);
+    white-space: pre-wrap; word-break: break-word;
+  }
+  .msg.ok { background: rgba(170, 199, 255, .12); border-color: rgba(170, 199, 255, .35); color: var(--primary); }
+  .hint { margin: 12px 0 0; font-size: 12px; color: var(--text-2); }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="head">
+    <h1>蓝奏云优享版</h1>
+    <p class="sub">用优享版账号登录，appToken 交给宿主保存</p>
+  </header>
+
+  <label class="field">
+    <span>账号（手机号 / 邮箱）</span>
+    <input id="account" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" enterkeyhint="next">
+  </label>
+  <label class="field">
+    <span>密码</span>
+    <input id="password" type="password" autocomplete="current-password" enterkeyhint="go">
+  </label>
+
+  <button class="primary" id="submit" type="button">登录</button>
+  <p class="hint">登录成功后拿到的是 appToken，不含 Cookie；设备号（uuid）会一并保存。</p>
+  <div class="msg hidden" id="msg" role="status" aria-live="polite"></div>
+</main>
+
+<script>
+/*
+ * 蓝奏云优享版登录页（宿主 login.mode="page"）。
+ *
+ * 全部照抄原版 ILanzouApi 的登录链路（未自行发明参数）：
+ *   1) GET  {APIS}/unproved/getUuid —— ILanzouApi.kt:64-75（参数见 buildUrl:483-506，头见 commonHeaders:510-529）
+ *   2) POST {APIS}/unproved/login   —— ILanzouApi.kt:77-93，body {"loginName","loginPwd"}，返回 data.appToken
+ *   timestamp 一律是 aesHex(毫秒)，AES-128-ECB + PKCS5 —— aesHex:764-771（密钥是 ILanzouConstants.kt 第 80 行的 AES_KEY 常量）
+ *   错误处理照 doExecLogin:718-738：409 + text/html 是访问验证（风控），非 2xx 报 HTTP 码，code!=200 透出 msg
+ *
+ * 语言里没有 crypto.subtle 的 ECB，所以复用本插件 ui/index.html 里那份纯 JS AES-128-ECB（与 node crypto 对拍一致），
+ * 不引第三方 CDN。明文密码只在本页内存变量里，不写 localStorage、不进 console.log。
+ */
+(function () {
+  'use strict';
+
+  var APIS = 'https://apis.ilanzou.com';                            // ILanzouConstants.kt:26
+  var WEB_SITE = 'https://www.ilanzou.com';                        // ILanzouConstants.kt:27
+  var GET_UUID = APIS + '/unproved/getUuid';                       // ILanzouConstants.kt:44
+  var LOGIN = APIS + '/unproved/login';                            // ILanzouConstants.kt:45
+  var WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'; // :33-34
+  var DEV_TYPE = '6';                                              // :36
+  var DEV_MODEL = 'chrome';                                        // :37（apis 用全小写；分享页 apix 才是 Chrome）
+  var DEV_VERSION = '125';                                         // :38
+  var AES_KEY = 'lanZouY-disk-app';                             // ILanzouConstants.kt:80
+
+  var elAccount = document.getElementById('account');
+  var elPassword = document.getElementById('password');
+  var elSubmit = document.getElementById('submit');
+  var elMsg = document.getElementById('msg');
+  var busy = false;
+
+  function showMsg(text, ok) {
+    elMsg.textContent = text;
+    elMsg.className = ok ? 'msg ok' : 'msg';
+  }
+  function clearMsg() { elMsg.className = 'msg hidden'; elMsg.textContent = ''; }
+  function hostError(message) { var e = new Error(message); e.host = true; return e; }
+
+  function textOf(res) {
+    var b = res && res.body;
+    if (b === null || b === undefined) return '';
+    if (typeof b === 'string') return b;
+    try { return JSON.stringify(b); } catch (e) { return String(b); }
+  }
+  function headerOf(res, name) {
+    var h = res && res.headers;
+    if (!h) return '';
+    if (Array.isArray(h)) {
+      for (var i = 0; i < h.length; i++) {
+        if (Array.isArray(h[i]) && String(h[i][0]).toLowerCase() === name) return String(h[i][1]);
+      }
+      return '';
+    }
+    for (var k in h) {
+      if (!Object.prototype.hasOwnProperty.call(h, k)) continue;
+      if (String(k).toLowerCase() !== name) continue;
+      var v = h[k];
+      return Array.isArray(v) ? String(v[0] || '') : String(v || '');
+    }
+    return '';
+  }
+
+  async function request(opts) {
+    if (!window.mustard || typeof window.mustard.request !== 'function') {
+      throw hostError('宿主没有注入 mustard.request：登录页需要宿主支持 login.mode="page"（请更新宿主或改用网页登录）');
+    }
+    var res;
+    try {
+      res = await window.mustard.request(opts);
+    } catch (e) {
+      throw new Error('网络请求失败：' + ((e && e.message) || '请检查网络后重试'));
+    }
+    if (res && res.__error) throw new Error('网络请求失败（' + res.__error + '）' + (res.message ? '：' + res.message : ''));
+    if (!res || typeof res !== 'object') throw new Error('宿主 request 返回为空，登录无法继续');
+    return res;
+  }
+
+  // ------------------------------------------------------------------ AES-128-ECB（PKCS5）
+  // 复用 plugins/ilanzou/ui/index.html 里的实现（同一份代码，未引外部库）。
+  function rotl8(x, n) { return ((x << n) | (x >> (8 - n))) & 0xff; }
+
+  function buildSbox() {
+    var sbox = new Array(256);
+    var p = 1, q = 1;
+    do {
+      p = (p ^ (p << 1) ^ ((p & 0x80) ? 0x1b : 0)) & 0xff;
+      q = (q ^ (q << 1)) & 0xff;
+      q = (q ^ (q << 2)) & 0xff;
+      q = (q ^ (q << 4)) & 0xff;
+      if (q & 0x80) q = (q ^ 0x09) & 0xff;
+      sbox[p] = (q ^ rotl8(q, 1) ^ rotl8(q, 2) ^ rotl8(q, 3) ^ rotl8(q, 4) ^ 0x63) & 0xff;
+    } while (p !== 1);
+    sbox[0] = 0x63;
+    return sbox;
+  }
+  // 惰性初始化：var 初始化语句在这里执行，提前赋值会拿到 undefined
+  var SBOX = null;
+  function sboxTable() { if (!SBOX) SBOX = buildSbox(); return SBOX; }
+
+  function xtime(a) { return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff; }
+  function gmul(a, b) {
+    var r = 0;
+    while (b) {
+      if (b & 1) r ^= a;
+      a = xtime(a);
+      b >>= 1;
+    }
+    return r & 0xff;
+  }
+  function expandKey(key) {
+    var w = new Array(176);
+    for (var i = 0; i < 16; i++) w[i] = key[i] & 0xff;
+    var rcon = 1;
+    for (var j = 16; j < 176; j += 4) {
+      var t0 = w[j - 4], t1 = w[j - 3], t2 = w[j - 2], t3 = w[j - 1];
+      if (j % 16 === 0) {
+        var tmp = t0;
+        t0 = sboxTable()[t1] ^ rcon;
+        t1 = sboxTable()[t2];
+        t2 = sboxTable()[t3];
+        t3 = sboxTable()[tmp];
+        rcon = xtime(rcon);
+      }
+      w[j] = w[j - 16] ^ t0;
+      w[j + 1] = w[j - 15] ^ t1;
+      w[j + 2] = w[j - 14] ^ t2;
+      w[j + 3] = w[j - 13] ^ t3;
+    }
+    return w;
+  }
+  function addRoundKey(s, w, round) {
+    for (var i = 0; i < 16; i++) s[i] ^= w[round * 16 + i];
+  }
+  function subBytes(s) {
+    for (var i = 0; i < 16; i++) s[i] = sboxTable()[s[i]];
+  }
+  function shiftRows(s) {
+    var t = s.slice();
+    for (var r = 1; r < 4; r++) for (var c = 0; c < 4; c++) s[r + 4 * c] = t[r + 4 * ((c + r) % 4)];
+  }
+  function mixColumns(s) {
+    for (var c = 0; c < 4; c++) {
+      var i = 4 * c;
+      var a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+      s[i] = gmul(a0, 2) ^ gmul(a1, 3) ^ a2 ^ a3;
+      s[i + 1] = a0 ^ gmul(a1, 2) ^ gmul(a2, 3) ^ a3;
+      s[i + 2] = a0 ^ a1 ^ gmul(a2, 2) ^ gmul(a3, 3);
+      s[i + 3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
+    }
+  }
+  function utf8Bytes(str) {
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        var c2 = str.charCodeAt(++i);
+        var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return out;
+  }
+  function aesHex(plain) {
+    var key = utf8Bytes(AES_KEY);
+    var w = expandKey(key);
+    var data = utf8Bytes(String(plain));
+    var pad = 16 - (data.length % 16);
+    for (var i = 0; i < pad; i++) data.push(pad);
+    var out = '';
+    for (var off = 0; off < data.length; off += 16) {
+      var block = data.slice(off, off + 16);
+      addRoundKey(block, w, 0);
+      for (var round = 1; round < 10; round++) {
+        subBytes(block); shiftRows(block); mixColumns(block); addRoundKey(block, w, round);
+      }
+      subBytes(block); shiftRows(block); addRoundKey(block, w, 10);
+      for (var b = 0; b < 16; b++) out += ('0' + block[b].toString(16)).slice(-2);
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ 请求
+  function encodeToken(value) {
+    return encodeURIComponent(String(value)).replace(/%3A/g, ':');
+  }
+
+  function buildUrl(path, uuid, appToken, extra, params) {
+    var parts = [
+      ['uuid', uuid],
+      ['devType', DEV_TYPE],
+      ['devCode', uuid],
+      ['devModel', DEV_MODEL],
+      ['devVersion', DEV_VERSION],
+      ['appVersion', ''],
+      ['timestamp', aesHex(String(Date.now()))]
+    ];
+    if (appToken) parts.push(['appToken', appToken]);
+    if (extra) parts.push(['extra', '2']);
+    if (params) parts = parts.concat(params);
+    return path + '?' + parts.map(function (p) { return p[0] + '=' + encodeToken(p[1]); }).join('&');
+  }
+
+  function commonHeaders(json) {
+    var h = {
+      'User-Agent': WEB_UA,
+      'Origin': WEB_SITE,
+      'Referer': WEB_SITE + '/',
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"',
+      'sec-fetch-dest': 'empty',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-site': 'same-site'
+    };
+    if (json) h['Content-Type'] = 'application/json; charset=utf-8';
+    return h;
+  }
+
+  function jsonOrThrow(res, loginStage) {
+    var ct = headerOf(res, 'content-type');
+    var text = textOf(res);
+    if (res.status === 409 && ct.indexOf('text/html') >= 0) {
+      throw new Error('触发访问验证（风控）：需要浏览器验证后才放行，请稍后重试或换网络');
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw new Error('服务端拒绝了这次请求（HTTP ' + res.status + '），可能被风控拦截');
+    }
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error('请求失败（HTTP ' + res.status + '）');
+    }
+    var json = null;
+    try { json = JSON.parse(text); } catch (e) { json = null; }
+    if (!json) {
+      if (ct.indexOf('text/html') >= 0) throw new Error('触发访问验证（风控）：返回了验证页，请稍后重试');
+      throw new Error('接口返回的不是 JSON，可能被风控拦截，请稍后重试');
+    }
+    if (Number(json.code) !== 200) {
+      throw new Error(json.msg || (loginStage ? '登录失败' : '请求失败') + '（code ' + json.code + '）');
+    }
+    return json;
+  }
+
+  async function getUuid() {
+    var kv = window.mustard && window.mustard.kv;
+    if (kv && typeof kv.get === 'function') {
+      try {
+        var cached = await kv.get('ilanzou_uuid');
+        if (typeof cached === 'string' && cached.length >= 8 && cached.length <= 128) return cached;
+      } catch (e) { /* 读不到就重新申请 */ }
+    }
+    var res = await request({
+      url: buildUrl(GET_UUID, '', null, true, null),
+      method: 'GET',
+      headers: commonHeaders(false)
+    });
+    var json = jsonOrThrow(res, false);
+    var uuid = json.uuid ? String(json.uuid) : '';
+    if (uuid.length < 8 || uuid.length > 128) throw new Error('拿不到设备号（getUuid 返回空），请稍后重试');
+    if (kv && typeof kv.set === 'function') {
+      try { await kv.set('ilanzou_uuid', uuid); } catch (e) { /* 存不下不影响登录 */ }
+    }
+    return uuid;
+  }
+
+  async function login(account, password) {
+    var uuid = await getUuid();
+    var res = await request({
+      url: buildUrl(LOGIN, uuid, null, true, null),
+      method: 'POST',
+      headers: commonHeaders(true),
+      body: JSON.stringify({ loginName: account, loginPwd: password })
+    });
+    var json = jsonOrThrow(res, true);
+    var token = json.data && json.data.appToken ? String(json.data.appToken) : '';
+    if (token.length < 16) throw new Error('登录成功响应里没有 appToken，请稍后重试');
+    return { appToken: token, uuid: uuid };
+  }
+
+  async function submit() {
+    if (busy) return;
+    var account = elAccount.value.trim();
+    var password = elPassword.value;
+    if (!account) { showMsg('请先填账号'); return; }
+    if (!password) { showMsg('请先填密码'); return; }
+    clearMsg();
+    busy = true;
+    elSubmit.disabled = true;
+    elSubmit.textContent = '登录中…';
+    try {
+      var out = await login(account, password);
+      elPassword.value = '';
+      if (!window.mustard || typeof window.mustard.loginDone !== 'function') {
+        throw hostError('宿主没有注入 mustard.loginDone，登录结果无法回传');
+      }
+      showMsg('登录成功，正在返回…', true);
+      await window.mustard.loginDone({ ok: true, extra: { appToken: out.appToken, uuid: out.uuid } });
+    } catch (e) {
+      showMsg(e && e.host ? e.message : ((e && e.message) || '登录失败，请重试'));
+    } finally {
+      busy = false;
+      elSubmit.disabled = false;
+      elSubmit.textContent = '登录';
+    }
+  }
+
+  elSubmit.addEventListener('click', submit);
+  elPassword.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
+
+  if (!window.mustard || typeof window.mustard.request !== 'function') {
+    showMsg('宿主没有注入登录页接口（mustard.request）。请更新宿主，或改用「网页登录」入口。');
+  }
+})();
+</script>
+</body>
+</html>
