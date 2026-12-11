@@ -1,7 +1,7 @@
 {
   "id": "pan123",
   "name": "123 云盘",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -24,12 +24,13 @@
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
   "login": {
-    "url": "https://yun.123pan.cn/",
-    "domains": [
-      "yun.123pan.cn",
-      "login.123pan.cn",
-      "www.123pan.com"
-    ],
+    "title": "123 云盘登录",
+    "web": {
+      "url": "https://yun.123pan.cn/",
+      "extract": {
+        "token": "localStorage.getItem('authorToken')"
+      }
+    },
     "cookieDomains": [
       "123pan.cn",
       "123pan.com"

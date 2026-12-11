@@ -338,6 +338,8 @@
     if (!pages.length || !pages[0].cid) { fail('PARSE_FAILED', '没有分P信息'); return; }
 
     var want = (await setting('pageIndex', '1')).trim().toLowerCase();
+    // 画质上限：设置里的 qn（默认 120 = 原口径），只作为 playurl 的上限，实际档位由服务端决定
+    var maxQuality = parseInt(await setting('maxQuality', '120'), 10) || 120;
     var chosen = want === 'all' ? pages : [pages[Math.max(0, (parseInt(want, 10) || 1) - 1)] || pages[0]];
 
     /* ④ 逐 P 取流 */
@@ -349,10 +351,10 @@
       var cid = String(p.cid);
       var item = null;
 
-      // ④-1 签名 DASH（qn=120，拿不到画质服务端会给能给的最高）
+      // ④-1 签名 DASH（qn=设置上限，拿不到画质服务端会给能给的最高）
       if (wbiReady) {
         var hi = null;
-        try { hi = await playurlWbi(v, cid, 120, 4048, mk); } catch (e) { hi = { err: String((e && e.message) || e) }; }
+        try { hi = await playurlWbi(v, cid, maxQuality, 4048, mk); } catch (e) { hi = { err: String((e && e.message) || e) }; }
         if (hi && hi.data) {
           var bs = bestStreams(hi.data.dash);
           if (bs) {

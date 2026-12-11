@@ -1,7 +1,7 @@
 {
   "id": "guangya",
   "name": "光鸭云盘",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -18,10 +18,10 @@
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "login": {
-    "url": "https://www.guangyapan.com/",
-    "domains": [
-      "guangyapan.com"
-    ],
+    "title": "光鸭云盘登录",
+    "web": {
+      "url": "https://www.guangyapan.com/"
+    },
     "cookieDomains": [
       "guangyapan.com"
     ],

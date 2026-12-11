@@ -1,7 +1,7 @@
 {
   "id": "pan115",
   "name": "115 网盘",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -21,11 +21,13 @@
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
   "login": {
-    "url": "https://115.com/",
-    "domains": [
-      "115.com",
-      "webapi.115.com"
-    ],
+    "title": "115 网盘登录",
+    "web": {
+      "url": "https://115.com/",
+      "requiredCookies": [
+        "UID"
+      ]
+    },
     "cookieDomains": [
       "115.com"
     ],

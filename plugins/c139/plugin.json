@@ -1,7 +1,7 @@
 {
   "id": "c139",
   "name": "139 云盘",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -20,11 +20,13 @@
   ],
   "ua": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36",
   "login": {
-    "url": "https://yun.139.com/m/#/login",
-    "domains": [
-      "yun.139.com",
-      "mail.10086.cn"
-    ],
+    "title": "139 云盘登录",
+    "web": {
+      "url": "https://yun.139.com/m/#/login",
+      "requiredCookies": [
+        "authorization"
+      ]
+    },
     "cookieDomains": [
       "139.com",
       "10086.cn"

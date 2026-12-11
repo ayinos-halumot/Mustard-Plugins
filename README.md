@@ -75,9 +75,32 @@ scripts/
   "type": "drive",
   "match": ["^https?://pan\\.example\\.com/s/"],
   "permissions": ["request:*.example.com", "session", "login", "download"],
-  "login": { "url": "https://pan.example.com/", "domains": ["example.com"] }
+  "login": {
+    "mode": "web",
+    "title": "示例网盘登录",
+    "web": {
+      "url": "https://pan.example.com/",
+      "requiredCookies": ["sid"]
+    },
+    "cookieDomains": ["example.com"]
+  },
+  "settings": [
+    { "key": "preferOriginal", "label": "优先原图", "type": "switch", "default": "true" }
+  ]
 }
 ```
+
+`login` 新契约（老字段 `url` / `domains` / `ua` / `script` 仍兼容，`url` 作为 `web.url` 的回落）：
+
+- `web.url`：网页登录地址；`login.api` 非空时登录页才多出「账号登录」tab（接口没核实就不要填）
+- `web.requiredCookies`：**登录后才会下发**的 Cookie 名，全部出现才算登录完成；不确定就留空，走「离开登录页 + Cookie 有变化」的保守判定
+- `cookieDomains`：宿主按它去 `CookieManager` 抓整域 Cookie —— 漏了就是「假登录」（存了空 Cookie 还以为登上了）
+- `web.extract`：`{"token": "localStorage.getItem('xxx')"}`，登录态只存在 localStorage 的平台靠它补 token
+- `mode`：`generic`（默认）/ `web`（只网页 + Cookie）/ `cookie`（只手动填 Cookie）
+
+`settings` 的值由宿主存储，插件用 `mustard.setting(key)` 读（读不到时回落到清单里的 `default`）。
+只声明插件**真的会读**的项：用户在界面上能改、改了必须真的影响行为，否则就是装饰品。
+`type` 可选 `switch` / `select`（必须带 `options`）/ `input` / `button`。
 
 插件需实现两个动作（宿主按需调用，参数从 `?action=` 传入）：
 

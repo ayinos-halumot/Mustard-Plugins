@@ -89,9 +89,36 @@ function checkOne(id) {
   }
 
   if (m.login) {
-    if (!m.login.url) err(id, '声明了 login 但缺 login.url');
+    // 新契约：网页登录地址在 login.web.url，老字段 login.url 作为回落
+    const lg = m.login;
+    const mode = String(lg.mode || 'generic').trim().toLowerCase();
+    const webUrl = (lg.web && lg.web.url) || lg.url || '';
+    const smsApi = (lg.sms && lg.sms.api) || '';
+    if (!['generic', 'web', 'cookie'].includes(mode)) {
+      err(id, `login.mode 非法：${mode}（可选 generic / web / cookie）`);
+    }
+    if (mode !== 'cookie' && !webUrl && !lg.api && !smsApi) {
+      err(id, '声明了 login 但没有登录入口（mode≠cookie 时至少要 web.url / url / api / sms.api 之一）');
+    }
+    if (lg.web && lg.web.requiredCookies !== undefined && !Array.isArray(lg.web.requiredCookies)) {
+      err(id, 'login.web.requiredCookies 必须是字符串数组');
+    }
     if (!perms.includes('login')) err(id, '声明了 login 但 permissions 没有 login');
   }
+
+  // settings：key 唯一、type 合法、select 必须有 options（只认真实生效的选项）
+  const seenKeys = new Set();
+  (Array.isArray(m.settings) ? m.settings : []).forEach((s, i) => {
+    if (!s || typeof s !== 'object' || !s.key) return err(id, `settings[${i}] 缺 key`);
+    if (seenKeys.has(s.key)) err(id, `settings 里 key 重复：${s.key}`);
+    seenKeys.add(s.key);
+    if (s.type && !['switch', 'select', 'input', 'button'].includes(s.type)) {
+      err(id, `settings[${i}].type 非法：${s.type}`);
+    }
+    if (s.type === 'select' && (!Array.isArray(s.options) || !s.options.length)) {
+      err(id, `settings[${i}]（${s.key}）是 select 但没有 options`);
+    }
+  });
 
   console.log(`  文件 ${files.length} 个，权限 ${perms.length} 条`);
 }

@@ -1,7 +1,7 @@
 {
   "id": "bilibili",
   "name": "哔哩哔哩",
-  "version": 2,
+  "version": 3,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
@@ -30,8 +30,11 @@
   ],
   "timeoutSec": 45,
   "login": {
-    "url": "https://passport.bilibili.com/login",
-    "domains": ["bilibili.com", "passport.bilibili.com", "www.bilibili.com"],
+    "title": "哔哩哔哩登录",
+    "web": {
+      "url": "https://passport.bilibili.com/login",
+      "requiredCookies": ["SESSDATA"]
+    },
     "cookieDomains": ["bilibili.com"]
   },
   "settings": [
@@ -40,6 +43,22 @@
       "label": "分P（1 / 2 / … / all = 全部）",
       "type": "input",
       "default": "1"
+    },
+    {
+      "key": "maxQuality",
+      "label": "画质上限",
+      "type": "select",
+      "default": "120",
+      "describe": "playurl 的 qn 上限（默认 120 = 原口径）。服务端只会给当前账号能拿到的档，未登录通常降到 480P",
+      "options": [
+        { "value": "120", "label": "4K（qn=120，默认）" },
+        { "value": "116", "label": "1080P60（qn=116）" },
+        { "value": "112", "label": "1080P+（qn=112）" },
+        { "value": "80", "label": "1080P（qn=80）" },
+        { "value": "74", "label": "720P60（qn=74）" },
+        { "value": "64", "label": "720P（qn=64）" },
+        { "value": "32", "label": "480P（qn=32）" }
+      ]
     }
   ]
 }

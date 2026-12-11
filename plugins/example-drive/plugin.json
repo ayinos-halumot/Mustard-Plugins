@@ -1,7 +1,7 @@
 {
   "id": "example-drive",
   "name": "示例网盘",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -9,8 +9,11 @@
   "match": ["^https?://pan\\.example\\.com/s/"],
   "permissions": ["request:*.example.com", "session", "login", "download"],
   "login": {
-    "url": "https://pan.example.com/",
-    "domains": ["example.com"],
+    "title": "示例网盘登录",
+    "web": {
+      "url": "https://pan.example.com/"
+    },
+    "cookieDomains": ["example.com"],
     "fresh": false
   },
   "timeoutSec": 40

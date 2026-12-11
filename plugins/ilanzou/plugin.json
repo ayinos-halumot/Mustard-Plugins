@@ -1,7 +1,7 @@
 {
   "id": "ilanzou",
   "name": "蓝奏云优享版",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",
@@ -18,10 +18,10 @@
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "login": {
-    "url": "https://www.ilanzou.com/",
-    "domains": [
-      "ilanzou.com"
-    ],
+    "title": "蓝奏云优享版登录",
+    "web": {
+      "url": "https://www.ilanzou.com/"
+    },
     "cookieDomains": [
       "ilanzou.com"
     ],

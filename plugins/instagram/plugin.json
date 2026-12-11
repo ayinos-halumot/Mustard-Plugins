@@ -1,7 +1,7 @@
 {
   "id": "instagram",
   "name": "Instagram",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
@@ -20,10 +20,5 @@
     "download"
   ],
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "timeoutSec": 60,
-  "login": {
-    "url": "https://www.instagram.com/accounts/login/",
-    "domains": ["instagram.com", "www.instagram.com"],
-    "cookieDomains": ["instagram.com"]
-  }
+  "timeoutSec": 60
 }

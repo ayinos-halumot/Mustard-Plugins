@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-11T06:11:23.288Z",
+  "generatedAt": "2026-12-11T08:23:08.640Z",
   "plugins": [
     {
       "id": "acfun",
@@ -16,35 +16,35 @@
     {
       "id": "baidu",
       "name": "百度网盘",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "百度网盘：分享链接列文件（share/verify + xpan/share list，支持子目录与提取码）与取直链（share/transfer 转存临时目录 → locatedownload appall 明文直链），登录态用 BDUSS",
-      "sha256": "654ae4a4eb0c5384face3ad776ace5d10f8925121b9c51d279cf77b636481625",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/baidu-v1.mustard"
+      "sha256": "f7320c2788b872a375f45a59f646bf3908aa2036f774ee7d1550cfb246827097",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/baidu-v2.mustard"
     },
     {
       "id": "bilibili",
       "name": "哔哩哔哩",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "B 站视频：wbi 签名取 DASH 最高画质（qn=120 → 64 降级），分轨时附音频轨供宿主合轨",
-      "sha256": "306979482012682235abb163761c42903c93797f1542516a06e147cd5259f283",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/bilibili-v2.mustard"
+      "sha256": "e0284370433a47227ed8a2f5a9a362156252afed4f151f9134494e30e393843d",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/bilibili-v3.mustard"
     },
     {
       "id": "c139",
       "name": "139 云盘",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "139 云盘（中国移动·和彩云）：分享链接/口令 → 文件列表与 OBS 预签名直链（getOutLinkInfoV6 / dlFromOutLinkV3，请求响应 AES-CBC 加密，mcloud-sign 按明文签名）",
-      "sha256": "7e08e4cb0619e7a85a7313338fe605deef87831d87044969777d3f13ebeabf5b",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/c139-v1.mustard"
+      "sha256": "49d28ce03f3f121de16f80fd11344c111bdf49191dff3f39d0332317fa0b9f46",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/c139-v2.mustard"
     },
     {
       "id": "douyin",
@@ -60,13 +60,13 @@
     {
       "id": "example-drive",
       "name": "示例网盘",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "最小网盘插件示例：实现 list（列文件）与 direct（取直链）两个动作",
-      "sha256": "b7ea372c21af79c2c293fd0c57df1934a52d865e697a7cb419a84d7281f917ed",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/example-drive-v1.mustard"
+      "sha256": "5cdee0869ef47f6b459adb67f789a87d98beea332a7c797089b01dce0f487eb1",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/example-drive-v2.mustard"
     },
     {
       "id": "example-media",
@@ -82,35 +82,35 @@
     {
       "id": "guangya",
       "name": "光鸭云盘",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "光鸭云盘：分享链接匿名列文件（share_access_token + share_page_files_list），分享取直链（get_share_download_url）；分享者关闭免登录下载（业务码 207）时需登录态转存，插件报 NEED_LOGIN",
-      "sha256": "dd7ead0e1791ee42280a1fd6303eafa29aebf8bfbf9e02664846f8c33efbd797",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/guangya-v1.mustard"
+      "sha256": "74d4a92cf6e457665ed4beb1d3dda2d5cb78d686d1c2a92ee0a54483a572c259",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/guangya-v2.mustard"
     },
     {
       "id": "ilanzou",
       "name": "蓝奏云优享版",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "蓝奏云优享版：匿名分享列目录（apix /unproved/share/list，timestamp 为 AES-128-ECB 签名）+ 匿名取直链（/unproved/file/redirect 302）；409 风控页与原版一样只重放一次，不做自动过验；账号 appToken 从宿主 session 读，插件不做转存",
-      "sha256": "4176239ff9b0abf5fff610869daf343b0fa719c335af47cb2e737b99393a7d33",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/ilanzou-v1.mustard"
+      "sha256": "0fbbf4eec6f4a6fb93dfc1dff0df4551c8f3e90a438873e25bbd3663caaac72d",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/ilanzou-v2.mustard"
     },
     {
       "id": "instagram",
       "name": "Instagram",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "Instagram 帖子/Reels：页面 HTML 的 video_versions 取单文件 mp4（合轨只作兜底）、image_versions2 取最大候选并还原成原图参数；多图轮播逐张展开",
-      "sha256": "a0ce76eb4d0f7e617d1fb556a3382354a0d4ad11d78f1a76657af1d1c5b2b628",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/instagram-v1.mustard"
+      "sha256": "de05805a1009b2ac4e1d6633986e7f6d0447c47a0ab6fce37e25d8f9649bc905",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/instagram-v2.mustard"
     },
     {
       "id": "kuaishou",
@@ -126,57 +126,57 @@
     {
       "id": "lanzou",
       "name": "蓝奏云",
-      "version": 2,
+      "version": 3,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "蓝奏云：落地页正则解析（iframe 下载页 / 同名 PHP 端点 ?file=N / var sign / data:{action:downprocess}），文件夹走 filemoreajax.php 分页（t/k 是随机变量名，须按 data 对象的变量引用解析；越界页回 zt=4 即列表结束），取链后探测下载节点：acw_sc__v2 人机校验按固定位置重排 + 掩码异或算出 Cookie 回放，遇「验证并下载」再提交 ajax.php 换终址。permissions 的域族与 LanzouConstants.HOST_REGEX 一一对应",
-      "sha256": "dd3c23f597dbf31f60c06feba45366754142b4af1592ae98c8dc13098d7e04d8",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/lanzou-v2.mustard"
+      "sha256": "93d2825527a2278515447bbb0ef11b3412fa3f414054d59b3782a5f07ddb7c0f",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/lanzou-v3.mustard"
     },
     {
       "id": "pan115",
       "name": "115 网盘",
-      "version": 1,
-      "spec": "1.0",
-      "type": "drive",
-      "minApp": "2.0.0",
-      "desc": "115 网盘：分享链接/口令 → 文件列表（webapi share/snap）与直链（share/downurl；网页端 50029 时退回转存+电脑端加密接口 proapi/app/chrome/downurl，RSA+XOR 私有协议用纯 JS 复刻）",
-      "sha256": "f65cf2e0859703735d006c3b714568000d7cdbbb966ec5d4558449c799b4e707",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pan115-v1.mustard"
-    },
-    {
-      "id": "pan123",
-      "name": "123 云盘",
-      "version": 1,
-      "spec": "1.0",
-      "type": "drive",
-      "minApp": "2.0.0",
-      "desc": "123 云盘：分享链接 → 文件列表（匿名 /b/api/share/get）与 CDN 直链（/b/api/share/download/info，需登录 Bearer + auth-key/auth-value 签名，设备标识 loginuuid 持久复用）",
-      "sha256": "491bcfeeb1081523f3c5af36942537b870e9ca9ef992399f85a8ee59c71caeaf",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pan123-v1.mustard"
-    },
-    {
-      "id": "pixiv",
-      "name": "Pixiv",
-      "version": 1,
-      "spec": "1.0",
-      "type": "media",
-      "minApp": "2.0.0",
-      "desc": "Pixiv 插画/漫画：ajax 接口取每页原图（p0…pN，不做裁切）；ugoira 动图与小说如实报不支持；匿名只能取公开作品",
-      "sha256": "d1a8ad4eb80c99814b48bb27ae65e5960694b0337bf46b7d4e5e046e4fc800f2",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pixiv-v1.mustard"
-    },
-    {
-      "id": "quark",
-      "name": "夸克网盘",
       "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
+      "desc": "115 网盘：分享链接/口令 → 文件列表（webapi share/snap）与直链（share/downurl；网页端 50029 时退回转存+电脑端加密接口 proapi/app/chrome/downurl，RSA+XOR 私有协议用纯 JS 复刻）",
+      "sha256": "d4cca1b7e2c9e72add65dcfa0fdc6d35c7dfccfabde86f9bc766f1c41ceaaac0",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pan115-v2.mustard"
+    },
+    {
+      "id": "pan123",
+      "name": "123 云盘",
+      "version": 2,
+      "spec": "1.0",
+      "type": "drive",
+      "minApp": "2.0.0",
+      "desc": "123 云盘：分享链接 → 文件列表（匿名 /b/api/share/get）与 CDN 直链（/b/api/share/download/info，需登录 Bearer + auth-key/auth-value 签名，设备标识 loginuuid 持久复用）",
+      "sha256": "6f5528ced7d19bb2047e79676a545e453e1162642e5087478c84f4f641cd40cd",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pan123-v2.mustard"
+    },
+    {
+      "id": "pixiv",
+      "name": "Pixiv",
+      "version": 2,
+      "spec": "1.0",
+      "type": "media",
+      "minApp": "2.0.0",
+      "desc": "Pixiv 插画/漫画：ajax 接口取每页原图（p0…pN，不做裁切）；ugoira 动图与小说如实报不支持；匿名只能取公开作品",
+      "sha256": "db627630664d932402ccd1d1404797b703f5e0ec768690a77332d7a80ecb97e2",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/pixiv-v2.mustard"
+    },
+    {
+      "id": "quark",
+      "name": "夸克网盘",
+      "version": 3,
+      "spec": "1.0",
+      "type": "drive",
+      "minApp": "2.0.0",
       "desc": "夸克网盘：分享链接列文件（sharepage/token + detail）与免转存取直链（file/download），登录态用宿主 session 里的 Cookie（__pus/__puus）",
-      "sha256": "562d8a32eefc1ee8753d73fa8ea06099c07712e54c0338830bd0ace5e3e7ca9c",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/quark-v2.mustard"
+      "sha256": "5c024d4e2154f6a8c20e5508ef6a6fb056bac17644c73794f95b0441ba2cfb35",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/quark-v3.mustard"
     },
     {
       "id": "twitter",
@@ -192,13 +192,13 @@
     {
       "id": "uc",
       "name": "UC 网盘",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "UC 网盘：分享链接列文件（sharepage/token + transfer_share/detail，支持子目录）与取直链（file/download；登录态用 __pus/__puus，游客态自动携带 __pugs）",
-      "sha256": "bd8d1392986f4a0bf73dd1819a95f9227023f15e86ff1bc05bcbaccaa6f05196",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/uc-v1.mustard"
+      "sha256": "633dc7fcb505971d7ce80803268230b0a1e2dd4806da3358922c8ca48e5aed62",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/uc-v2.mustard"
     },
     {
       "id": "wechat-mp",
@@ -214,35 +214,35 @@
     {
       "id": "weibo",
       "name": "微博",
-      "version": 4,
-      "spec": "1.0",
-      "type": "media",
-      "minApp": "2.0.0",
-      "desc": "微博：逐张按真实字节数探测 original/large/orj1080/mw2000 取最大可用原图（orj1080 实测比 original 小 4 倍，不再优先）、视频多字段兜底、视频页兜底捞 mp4",
-      "sha256": "9d40af09ae15f2794a2e155e2c31cf6a66a55de8c7a4b037305d30fa3f830a4c",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/weibo-v4.mustard"
-    },
-    {
-      "id": "xiaohongshu",
-      "name": "小红书",
       "version": 5,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
+      "desc": "微博：逐张按真实字节数探测 original/large/orj1080/mw2000 取最大可用原图（orj1080 实测比 original 小 4 倍，不再优先）、视频多字段兜底、视频页兜底捞 mp4",
+      "sha256": "a3ac73074efcf0daaf92fa5f201143320021134d69f783d22d6c287e51158346",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/weibo-v5.mustard"
+    },
+    {
+      "id": "xiaohongshu",
+      "name": "小红书",
+      "version": 6,
+      "spec": "1.0",
+      "type": "media",
+      "minApp": "2.0.0",
       "desc": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片；v5 起显式读 session().cookie 并按原版解析器同口径请求（桌面 UA explore → iOS UA discovery），cookie 为空时单独报 NO_SESSION 而不是笼统的「需要登录」",
-      "sha256": "f1a95601c60ca99c4dd758f63c36e53d86f0bb423fb55a276935c9032fa33946",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xiaohongshu-v5.mustard"
+      "sha256": "52cbbf259aa0951a013acd688c109430daecd9b217701645f7f79dc1c4b598ca",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xiaohongshu-v6.mustard"
     },
     {
       "id": "xunlei",
       "name": "迅雷网盘",
-      "version": 1,
+      "version": 2,
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "迅雷网盘：分享链接列文件（匿名可读）+ 转存到临时目录取直链；需要宿主提供 access_token 与 X-Device-Id，captcha 签名缺省时降级为 NEED_HOST_FP",
-      "sha256": "419fd4b4cf2e1a0cdf23ff41c0346ef6e37ae7fed3962447ceaeba4666bd516e",
-      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xunlei-v1.mustard"
+      "sha256": "39e2a0b4e3876a27df54b217f0d71079592cd2cfcdc1b9bfff712b50ea573afe",
+      "url": "https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist/xunlei-v2.mustard"
     }
   ]
 }

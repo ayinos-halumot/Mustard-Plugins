@@ -1,7 +1,7 @@
 {
   "id": "pixiv",
   "name": "Pixiv",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
@@ -23,8 +23,8 @@
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "timeoutSec": 40,
   "login": {
-    "url": "https://www.pixiv.net/",
-    "domains": ["pixiv.net", "www.pixiv.net"],
+    "mode": "cookie",
+    "title": "Pixiv 登录",
     "cookieDomains": ["pixiv.net"]
   }
 }

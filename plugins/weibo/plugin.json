@@ -1,7 +1,7 @@
 {
   "id": "weibo",
   "name": "微博",
-  "version": 4,
+  "version": 5,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
@@ -36,6 +36,13 @@
       "label": "转发微博取原博内容",
       "type": "switch",
       "default": "true"
+    },
+    {
+      "key": "permitDegrade",
+      "label": "允许降级到压缩档",
+      "type": "switch",
+      "default": "true",
+      "describe": "关掉后只保留 original/large 原图档；只有 orj1080/mw2000 等重压档的图会被丢弃"
     }
   ]
 }

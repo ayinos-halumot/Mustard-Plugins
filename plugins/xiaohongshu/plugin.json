@@ -1,7 +1,7 @@
 {
   "id": "xiaohongshu",
   "name": "小红书",
-  "version": 5,
+  "version": 6,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
@@ -22,8 +22,10 @@
   ],
   "timeoutSec": 60,
   "login": {
-    "url": "https://www.xiaohongshu.com/login",
-    "domains": ["xiaohongshu.com", "www.xiaohongshu.com", "edith.xiaohongshu.com"],
+    "title": "小红书登录",
+    "web": {
+      "url": "https://www.xiaohongshu.com/login"
+    },
     "cookieDomains": ["xhscdn.com", "xiaohongshu.com"],
     "ua": "desktop"
   },
