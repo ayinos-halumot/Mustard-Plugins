@@ -1,7 +1,7 @@
 {
   "id": "quark",
   "name": "夸克网盘",
-  "version": 1,
+  "version": 2,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",

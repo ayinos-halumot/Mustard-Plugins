@@ -1,0 +1,316 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>AcFun</title></head>
+<body>
+<script>
+/**
+ * AcFun 媒体插件（Mustard 插件规范 spec 1.0）—— 逐行对照 YunX 原版 AcFunParser.kt
+ *
+ * 原版（Mustard/app/src/main/kotlin/com/mustard/app/data/network/video/AcFunParser.kt）：
+ *   GET https://www.acfun.cn/v/ac<id>?quickViewId=videoInfo_new&ajaxpipe=1（桌面 Chrome UA + Referer）
+ *   → 抠 window.videoInfo → 内嵌 JSON 被转义两层，先还原引号再 JSONObject 解析
+ *   → title / description / user.name / user.id / coverUrl / createTime
+ *   → currentVideoInfo.ksPlayJson（字符串，需再解析一次）→ adaptationSet[0].representation[].url
+ *   → 固定取第 4 档（≈720P，不足 4 档退回第 1 档），产出 isHls=true、quality="720P" 的一条视频。
+ *
+ * 实测（2026-12-11，node 直连 + 与插件同口径的请求头）：
+ *   - 该接口返回的是 **JSON 信封** `{"html":"<script class=\"videoInfo\"> … window.videoInfo ={…}"}`
+ *     ＋尾部有一段非 JSON 注释（`/*<!-- fetch-stream -->*\/`），所以不能直接 JSON.parse 整段：
+ *     先按括号匹配取出外层对象 → 取 .html，再取 window.videoInfo（原版的正则 + 两次 replace 在此等价）；
+ *   - ksPlayJson 里 5 档均为 m3u8（如 hls_540p_2.m3u8），带 Referer/UA 直取 200 application/vnd.apple.mpegurl；
+ *   - 档位顺序实测为 1080P+ / 1080P / 720P / 540P / 360P —— **原版的第 4 档是 540P，不是注释里写的 ≈720P**；
+ *     为了与原版一致，默认仍取第 4 档，另给 setting（qualityIndex）可改成最高档。
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return JSON.parse(N.session() || '{}'); } catch (e) { return {}; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      device: function (a) { try { return JSON.parse(N.device(JSON.stringify(a || {}))); } catch (e) { return {}; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  /* ───────────────────────────── 小工具 ───────────────────────────── */
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    payload.notice = payload.notice || '';
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
+  }
+  function log(m) { try { mustard.log('[acfun] ' + m); } catch (e) { /* 忽略 */ } }
+
+  async function setting(key, def) {
+    try {
+      var v = await mustard.setting(key);
+      if (v && typeof v === 'object' && 'value' in v) v = v.value;
+      if (v === undefined || v === null || v === '') return def;
+      return String(v);
+    } catch (e) { return def; }
+  }
+  function pick(o) {
+    if (!o) return null;
+    if (typeof o === 'object') return o;
+    try { return JSON.parse(o); } catch (e) { return null; }
+  }
+  function str(v) { return v === undefined || v === null || v === 'null' ? '' : String(v); }
+
+  /* ── 原版 VideoHttp 常量（AcFun 用桌面 Chrome UA） ── */
+  var UA_CHROME = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  var REFERER = 'https://www.acfun.cn/';
+
+  /* ── 括号匹配取 JSON 子串（跳过字符串里的 {} 与转义） ── */
+  function braceFrom(text, from) {
+    if (!text) return null;
+    var start = text.indexOf('{', from || 0);
+    if (start < 0) return null;
+    var depth = 0, inStr = false, esc = false;
+    for (var i = start; i < text.length; i++) {
+      var c = text.charAt(i);
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth === 0) return text.slice(start, i + 1); }
+    }
+    return null;
+  }
+
+  /* ── 原版 VideoHttp.unescapeQuotes：把 `\"` 还原成 `"`（AcFun 的内嵌 JSON 会被转义一层） ── */
+  function unescapeQuotes(text) {
+    return String(text).replace(/\\"/g, '"').replace(/\\\//g, '/');
+  }
+
+  /**
+   * ajaxpipe 的响应是 JSON 信封 `{"html":"…"}`＋尾部非 JSON 注释。
+   * 先按括号匹配取外层对象再取 .html；取不到就把原文当 HTML（兼容直接返回 HTML 的情况）。
+   */
+  function htmlOf(body) {
+    var outer = braceFrom(body, 0);
+    if (outer) {
+      var o = pick(outer);
+      if (o && typeof o.html === 'string' && o.html) return o.html;
+    }
+    return body || '';
+  }
+
+  /* ── 取 window.videoInfo（原版 extractInlineJson + 两层反转义） ── */
+  function videoInfoOf(html) {
+    var markers = ['window.videoInfo', 'window.pageInfo'];
+    var text = String(html);
+    /* 有的样本整段 HTML 被转义过（里面残留 \" ）：这时 braceFrom 会把 \" 里的引号当成
+       字符串边界，括号匹配直接跑飞（返回 null），后面再 JSON.parse 也救不回来。
+       所以对「整体拆掉一层 \" 」的文本再试一遍，覆盖 HTML 单/双转义的样本。 */
+    var texts = [text];
+    var dequoted = text.replace(/\\"/g, '"');
+    if (dequoted !== text) texts.push(dequoted);
+
+    for (var t = 0; t < texts.length; t++) {
+      for (var i = 0; i < markers.length; i++) {
+        var at = texts[t].indexOf(markers[i]);
+        if (at < 0) continue;
+        var raw = braceFrom(texts[t], at);
+        if (!raw) continue;
+        var info = pick(raw);
+        if (info) return info;
+        /* 还有一层转义时先还原引号再试一次 */
+        var fixed = pick(unescapeQuotes(raw));
+        if (fixed) return fixed;
+        /* 第三轮：raw 里还留着 \" 时，先自己拆一层 \"，再走一遍 unescapeQuotes */
+        var twice = pick(unescapeQuotes(String(raw).replace(/\\"/g, '"')));
+        if (twice) return twice;
+      }
+    }
+    return null;
+  }
+
+
+  /**
+   * 取某一档 m3u8（原版 pickM3u8）。
+   * 原版固定取第 4 档（下标 3）、不足 4 档退回首档；这里保持同一逻辑，
+   * 仅把下标做成设置项（默认 3 = 原版行为）。
+   */
+  function pickM3u8(info, wanted) {
+    var current = info && info.currentVideoInfo;
+    if (!current) return null;
+    var ksPlay = current.ksPlayJson;
+    if (typeof ksPlay === 'string') ksPlay = pick(ksPlay);
+    if (!ksPlay || typeof ksPlay !== 'object') return null;
+    var sets = ksPlay.adaptationSet;
+    var reps = sets && sets.length && sets[0] ? sets[0].representation : null;
+    if (!reps || !reps.length) return null;
+    var urls = [];
+    for (var i = 0; i < reps.length; i++) {
+      var u = reps[i] ? str(reps[i].url) : '';
+      if (u) urls.push({ url: u, rep: reps[i] });
+    }
+    if (!urls.length) return null;
+    var idx = wanted >= 0 && wanted < urls.length ? wanted : 0;
+    return { url: urls[idx].url, rep: urls[idx].rep, index: idx, total: urls.length };
+  }
+
+  /** 档位名（仅用于 media.quality 展示；原版对第 4 档写死 "720P"，这里保持一致） */
+  function tierLabel(rep) {
+    return str(rep && (rep.qualityType || rep.qualityLabel)).toUpperCase();
+  }
+  function qualityLabel(rep, index) {
+    if (index === 3) return '720P';
+    var label = tierLabel(rep);
+    return label || ('档位' + (index + 1));
+  }
+
+  /** `createTime` 一般是 `2024-12-1`；万一某天变成毫秒/秒时间戳也能兜住（原版 parseCreateTime） */
+  function parseCreateTime(value) {
+    var v = str(value).trim();
+    if (!v) return 0;
+    if (/^\d+$/.test(v)) {
+      var n = parseInt(v, 10);
+      return n > 1000000000000 ? Math.floor(n / 1000) : n;
+    }
+    var m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(v);
+    if (m) {
+      var d = new Date(Date.UTC(parseInt(m[1], 10), parseInt(m[2], 10) - 1, parseInt(m[3], 10)));
+      var t = Math.floor(d.getTime() / 1000);
+      return isNaN(t) ? 0 : t;
+    }
+    return 0;
+  }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url').trim();
+  if (!target) { fail('UNSUPPORTED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  try {
+    /* ① 识别 ac 号（原版规则：acfun.cn/.*(?:ac=|/ac)(\d+)） */
+    var m = /acfun\.cn\/.*?(?:ac=|\/ac)(\d+)/.exec(target) || /\/ac(\d+)/.exec(target);
+    if (!m) { fail('UNSUPPORTED', '识别不出 AcFun 视频号（支持 acfun.cn/v/ac<id>、/ac<id>、?ac=<id>）'); return; }
+    var id = m[1];
+
+    var session = {};
+    try { session = mustard.session() || {}; } catch (e) { session = {}; }
+    var cookie = str(session.cookie);
+
+    var headers = { 'User-Agent': UA_CHROME, 'Referer': REFERER };
+    if (cookie) headers['Cookie'] = cookie;
+
+    /* ② 原版请求地址：quickViewId=videoInfo_new&ajaxpipe=1 才内嵌 window.videoInfo */
+    var url = 'https://www.acfun.cn/v/ac' + id + '?quickViewId=videoInfo_new&ajaxpipe=1';
+    var r;
+    try {
+      r = await mustard.request({ url: url, headers: headers, as: 'text', timeoutSec: 20 });
+    } catch (e) {
+      fail('UNSUPPORTED', 'AcFun 视频页请求失败（网络超时，不是风控）：' + str(e && e.message));
+      return;
+    }
+    var status = (r && r.status) || 0;
+    if (status === 403 || status === 418 || status === 429) {
+      fail('BLOCKED', 'AcFun 视频页被风控拦截（HTTP ' + status + '）');
+      return;
+    }
+    if (status === 404 || status === 410) {
+      fail('NOT_FOUND', 'AcFun 视频不存在（HTTP ' + status + '）');
+      return;
+    }
+
+    var body = (r && r.body) || '';
+    var html = htmlOf(body);
+    var info = videoInfoOf(html);
+    if (!info) {
+      fail('NOT_FOUND', 'AcFun 视频信息解析失败（页面里没有 videoInfo，可能已删除）');
+      return;
+    }
+
+    /* ③ 取 m3u8（默认第 4 档 = 原版） */
+    var wantedRaw = await setting('qualityIndex', '3');
+    var wanted = parseInt(wantedRaw, 10);
+    if (isNaN(wanted) || wanted < 0) wanted = 3;
+    var stream = pickM3u8(info, wanted);
+    if (!stream) {
+      fail('UNSUPPORTED', 'AcFun 未取到视频流地址');
+      return;
+    }
+
+    /* ④ 元数据（原版同口径） */
+    var title = str(info.title);
+    var description = str(info.description);
+    var user = info.user || {};
+    var base = title.replace(/[\\/:*?"<>|\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || ('AcFun_' + id);
+    var quality = qualityLabel(stream.rep, stream.index);
+
+    var notices = [];
+    var actualTier = tierLabel(stream.rep);
+    if (stream.total && stream.index === 3) {
+      notices.push('按原版口径取第 4 档（该档实际为 ' + (actualTier || '未知') + '，quality 字段沿用原版写死的 720P）；想要更高画质可在插件设置里改 qualityIndex');
+    } else if (stream.total) {
+      notices.push('取第 ' + (stream.index + 1) + ' 档 / 共 ' + stream.total + ' 档' + (actualTier ? '（' + actualTier + '）' : ''));
+    }
+    notices.push('AcFun 是 m3u8（HLS），已标记 isHls，由宿主 HLS 下载路径合并');
+
+    log('ok ac' + id + ' idx=' + stream.index + '/' + stream.total);
+    finish({
+      ok: true,
+      title: title || ('AcFun_' + id),
+      cover: str(info.coverUrl),
+      meta: {
+        platform: 'acfun',
+        title: title,
+        author: str(user.name),
+        authorId: str(user.id),
+        cover: str(info.coverUrl),
+        desc: description,
+        timestamp: parseCreateTime(info.createTime),
+        quality: quality
+      },
+      media: [{
+        url: stream.url,
+        kind: 'video',
+        quality: quality,
+        name: base + '.mp4',
+        isHls: true,
+        headers: headers
+      }],
+      folder: title,
+      notice: notices.join('；')
+    });
+  } catch (e) {
+    if (e && e.code) fail(e.code, e.message);
+    else fail('UNSUPPORTED', 'AcFun 解析失败：' + str((e && e.message) || e));
+  }
+})();
+</script>
+</body>
+</html>

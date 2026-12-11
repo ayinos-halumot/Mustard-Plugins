@@ -1,0 +1,987 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>139 云盘插件</title>
+<script>
+/**
+ * 宿主 facade 垫片。
+ *
+ * 宿主（Mustard/PluginRuntime.kt）只往 WebView 挂了 `window.mustardNative.*`，参数与返回值都是 JSON 字符串；
+ * 插件规范写的是 `mustard.request({...})` / `mustard.finish({...})`（对象入、对象出）。这层转换原来没人做，
+ * 这里补上：同步返回，因而 `await` 也是对的。宿主以后自己注入 facade 时，这段会因 `window.mustard` 已存在而整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 139 云盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接或口令>                → { ok, drive:'c139', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接或口令>&fid=<文件id>  → { ok, url, headers }
+ *
+ * 对齐 YunX（C139Api.kt / C139Constants.kt / C139Kouling.kt / C139DeviceInfo.kt）：
+ *   1) 分享列目录 POST share-kd-njs.yun.139.com/.../IOutLink/getOutLinkInfoV6
+ *      —— **匿名**调用（不带 Authorization / mcloud-sign / mcloud-*），body 仍按 AES-128-CBC 加密，
+ *         必须带 hcy-cool-flag:1 让网关走解密路径；`pCaID` 根目录固定 "root"。
+ *      —— 目录在 data.caLst（caID/caName），文件在 data.coLst（coID/coName/coSize/coType==2 也是目录）。
+ *   2) 分享标题/明文提取码 POST .../IOutLink/getOutLinkGeneral（匿名，JSON 明文响应）
+ *   3) 分享直链 POST .../IOutLink/dlFromOutLinkV3（body 加密 + mcloud-sign 按**明文**算；
+ *      account 取自登录 Cookie 的 authorization，响应 data.redrUrl 是 OBS 预签名地址，900s 有效）
+ *   4) 口令（形如 /*abc123:/）走两段 XML 接口：.../IOutLink 与 .../saes_CYOutLink.IOutLink，
+ *      密钥是 App release 的 **AES-192**，与普通分享的 16 字节密钥不能串用。
+ *
+ * 加密格式（两处一致）：base64( IV(16B) ‖ AES-CBC-PKCS7(key, IV, 明文) )；解密后若是 gzip（1f 8b）先解压。
+ * 纯 JS 实现 AES / MD5，不依赖 WebCrypto（WebView 里 crypto.subtle 不保证可用），也不引外部库。
+ */
+(async function () {
+  // ---------------------------------------------------------------- 常量（对齐 C139Constants.kt）
+  var SHARE_BASE = 'https://share-kd-njs.yun.139.com';
+  var U_LIST = SHARE_BASE + '/yun-share/richlifeApp/devapp/IOutLink/getOutLinkInfoV6';
+  var U_LINK = SHARE_BASE + '/yun-share/richlifeApp/devapp/IOutLink/dlFromOutLinkV3';
+  var U_GENERAL = SHARE_BASE + '/yun-share/richlifeApp/devapp/IOutLink/getOutLinkGeneral';
+  var U_CODE_INFO = SHARE_BASE + '/yun-share/richlifeApp/devapp/IOutLink';
+  var U_CODE_GENERAL = SHARE_BASE + '/yun-share/richlifeApp/devapp/saes_CYOutLink.IOutLink';
+
+  /** 普通分享接口的 16 字节 AES 密钥（139 网关固定值，全部账号共用） */
+  var KEY_SHARE = 'PVGDwmcvfs1uV3d1';
+  /** 口令 XML 接口的 24 字节 AES-192 密钥（App release 固定值） */
+  var KEY_CODE = '2olBaQGYnEKoStYomsd1n7ax';
+
+  var SHARE_X_DEVICEINFO = '||3|12.27.0|||||chrome 150.0.0.0|360X444|zh-cn|||';
+  var SHARE_X_CHANNEL = '10245500';
+  var SHARE_X_MM = '0002';
+  var APP_VERSION = '13.2.4';
+  var APP_CHANNEL = '10000023';
+  var APP_MM_SOURCE = '021';
+  var MOBILE_UA = 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'Chrome/150.0.0.0 Mobile Safari/537.36';
+  var PAGE_SIZE = 200;       // 原版 C139Api.getShareFiles：bNum..eNum 一页 200 条
+  // 原版按 begin/end 连续翻页、没有页数上限；这里取 100 页（= 20000 项）作为死循环护栏，
+  // 真正的结束条件是「本页 coLst 不足 200 条」（见 listAll）。
+  var MAX_PAGES = 100;
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    if (payload && payload.ok) note('完成');
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+  function note(text) {
+    try {
+      if (typeof document === 'undefined') return;
+      var el = document.getElementById('status');
+      if (!el) {
+        el = document.createElement('p');
+        el.id = 'status';
+        el.style.cssText = "font:14px/1.5 -apple-system,'PingFang SC',sans-serif;color:#666;padding:12px";
+        (document.body || document.documentElement).appendChild(el);
+      }
+      el.textContent = text;
+    } catch (e) { /* 无 UI 环境（测试）时忽略 */ }
+  }
+
+  async function main() {
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var rawUrl = (q.get('url') || '').trim();
+  var fidArg = q.get('fid') || '';
+  var pdirArg = q.get('pdir') || q.get('pdirFid') || '';
+
+  if (!rawUrl) return fail('BAD_ARGS', '缺少 url（分享链接或口令）');
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+  try {
+    note('正在解析分享…');
+    var session = await getSession();
+    var cookie = cookieOf(session);
+    var authorization = authOf(cookie);
+
+    // 1) 输入 → linkID（分享链接直取；口令先换分享链接）
+    var share = await resolveShare(rawUrl, cookie, authorization, q);
+    var linkId = share.shareId;
+    var title = share.title;
+    var passwd = share.passwd;
+
+    if (action === 'list') {
+      // 标题/明文提取码：getOutLinkGeneral（匿名，一次请求两用，与 YunX createSession 一致）
+      var general = await getOutLinkGeneral(linkId);
+      if (!passwd && general.password) passwd = general.password;
+      if (general.title) title = general.title;
+
+      var files = await listAll(linkId, passwd, 'root');
+      note('已列出 ' + files.length + ' 项');
+      return done({
+        ok: true,
+        drive: 'c139',
+        shareId: linkId,
+        title: title || linkId,
+        files: files.map(function (f) {
+          return { fid: f.fid, name: f.name, size: f.size, isDir: f.isDir };
+        })
+      });
+    }
+
+    // ---- direct ----
+    if (!authorization) {
+      return fail('NEED_LOGIN', '139 直链需要登录态（Cookie 里的 authorization）：请先在宿主里登录 139 云盘账号');
+    }
+    var account = accountOf(cookie, authorization);
+    if (!account) {
+      return fail('NEED_LOGIN', '139 登录 Cookie 里取不到账号（authorization / ORCHES-I-ACCOUNT-ENCRYPT）：请重新登录');
+    }
+    var parent = pdirArg || 'root';
+    var list = await listAll(linkId, passwd, parent);
+    var target = null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].fid === fidArg) { target = list[i]; break; }
+    }
+    if (!target && parent !== 'root') {
+      // 子目录里的文件：托管方给的 fid 可能来自另一层，回到根再找一次
+      var rootList = await listAll(linkId, passwd, 'root');
+      for (var j = 0; j < rootList.length; j++) {
+        if (rootList[j].fid === fidArg) { target = rootList[j]; break; }
+      }
+    }
+    if (!target) return fail('NOT_FOUND', '分享里找不到 fid=' + fidArg + '（子目录请带 ?pdir=<父目录 caID>）');
+    if (target.isDir) return fail('BAD_ARGS', '这是文件夹，不是文件：' + target.name);
+
+    note('正在取直链…');
+    var link = await getDownloadLink(target.fid, linkId, account, authorization);
+    done({
+      ok: true,
+      drive: 'c139',
+      url: link.url,
+      filename: target.name,
+      size: target.size,
+      headers: { 'User-Agent': MOBILE_UA, 'Referer': 'https://yun.139.com/' }
+    });
+  } catch (e) {
+    if (finished) return;
+    fail((e && e.code) || 'BLOCKED', (e && e.message) || '139 解析失败');
+  }
+
+  }
+
+  // 上面的 var 初始化（AES / B64C 等）必须先于主流程执行，所以 main 放在脚本末尾调用
+  main();
+
+  // ---------------------------------------------------------------- 分享入口
+
+  /**
+   * 输入可能是：139 分享链接、口令（/*abc:/）或整段文案。
+   * @returns {{shareId,title,passwd}}
+   */
+  async function resolveShare(text, cookie, authorization, params) {
+    var pwdFromParam = (params.get('pwd') || params.get('passcode') || params.get('password') || '').trim();
+    var linkMatch = String(text).match(/https?:\/\/[^\s]+/);
+    var link = linkMatch ? linkMatch[0].replace(/[。，,；;)\]}"']+$/, '') : '';
+
+    // A. 普通分享链接：/shareweb/#/w/i/<linkID>
+    var sid = shareIdOf(link) || shareIdOf(text);
+    if (sid) {
+      return { shareId: sid, title: '', passwd: pwdFromParam || pwdInText(text) };
+    }
+
+    // B. 口令：/*abc123:/ 或 /*中文口令:/
+    var kou = parseKouling(text);
+    if (!kou) {
+      throw { code: 'BAD_ARGS', message: '不是 139 分享链接或口令：' + text };
+    }
+    note('正在解析口令…');
+    var resolved = await resolveKouling(kou, cookie, authorization, pwdFromParam);
+    var newId = shareIdOf(resolved.shareUrl);
+    if (!newId) throw { code: 'NOT_FOUND', message: '口令换出的链接不是 139 分享：' + resolved.shareUrl };
+    return {
+      shareId: newId,
+      title: resolved.title,
+      passwd: pwdFromParam || kou.password || resolved.password
+    };
+  }
+
+  function shareIdOf(text) {
+    var m = String(text).match(/yun\.139\.com\/shareweb\/[^\s]*?\/w\/i\/([\w-]+)/i);
+    return m ? m[1] : '';
+  }
+
+  function pwdInText(text) {
+    var m = String(text).match(/(?:提取码|访问码|密码)\s*[：:]\s*([\w]{4,8})/);
+    return m ? m[1] : '';
+  }
+
+  /** 口令识别（对齐 C139KoulingParser）：/*code:/，纯中文口令 codeType=2 */
+  function parseKouling(text) {
+    var m = String(text).match(/\/\*([\w\u4e00-\u9fa5-]{1,64}):\//);
+    if (!m) return null;
+    var code = m[1];
+    var chinese = /^[\u4e00-\u9fa5]+$/.test(code);
+    return { code: code, codeType: chinese ? 2 : 1, password: pwdInText(text) };
+  }
+
+  /** 口令 → 真实分享链接（两段 XML，AES-192） */
+  async function resolveKouling(kou, cookie, authorization, passwordOverride) {
+    var account = accountOf(cookie, authorization) || '';
+    var pwd = passwordOverride || kou.password || '';
+    var infoXml = await postShareCodeXml(U_CODE_INFO, buildKoulingInfo(kou, account, pwd), authorization);
+    var info = parseKoulingInfo(infoXml);
+    var finalPwd = pwd || info.password;
+    var generalXml = await postShareCodeXml(U_CODE_GENERAL, buildKoulingGeneral(kou, account, finalPwd), authorization);
+    var general = parseKoulingGeneral(generalXml);
+    return {
+      shareUrl: general.shareUrl,
+      linkId: general.linkId,
+      title: general.title || info.title,
+      password: finalPwd
+    };
+  }
+
+  function buildKoulingInfo(kou, account, password) {
+    return '<getOutLinkInfoV6><getOutLinkInfoReq>' +
+      '<account>' + xmlText(account) + '</account>' +
+      '<bNum>1</bNum><caSrt>0</caSrt><coSrt>0</coSrt><eNum>100</eNum>' +
+      '<isPasswd>' + (password ? 1 : 0) + '</isPasswd>' +
+      '<passwd><![CDATA[' + String(password).replace(/\]\]>/g, ']]]]><![CDATA[>') + ']]></passwd>' +
+      '<linkCode><![CDATA[' + String(kou.code).replace(/\]\]>/g, ']]]]><![CDATA[>') + ']]></linkCode>' +
+      '<linkCodeType>' + kou.codeType + '</linkCodeType><pCaID><![CDATA[root]]></pCaID><srtDr>1</srtDr>' +
+      '</getOutLinkInfoReq></getOutLinkInfoV6>';
+  }
+
+  function buildKoulingGeneral(kou, account, password) {
+    return '<getOutLinkGeneralV4><getOutLinkGeneralReq>' +
+      '<account>' + xmlText(account) + '</account><linkID></linkID>' +
+      '<passwd><![CDATA[' + String(password).replace(/\]\]>/g, ']]]]><![CDATA[>') + ']]></passwd>' +
+      '<pCaID><![CDATA[root]]></pCaID><caSrt>0</caSrt><coSrt>0</coSrt><srtDr>1</srtDr>' +
+      '<bNum>1</bNum><eNum>100</eNum><isLinkCode>0</isLinkCode>' +
+      '<linkCode><![CDATA[' + String(kou.code).replace(/\]\]>/g, ']]]]><![CDATA[>') + ']]></linkCode>' +
+      '<linkCodeType>' + kou.codeType + '</linkCodeType>' +
+      '</getOutLinkGeneralReq></getOutLinkGeneralV4>';
+  }
+
+  function xmlText(v) {
+    return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+  }
+
+  function readTag(xml, tag) {
+    var re = new RegExp('<' + tag + '(?:\\s[^>]*)?>([\\s\\S]*?)<\\/' + tag + '>');
+    var m = xml.match(re);
+    if (!m) return '';
+    return m[1].replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').trim();
+  }
+
+  function xmlResult(xml) {
+    var rootTag = xml.match(/<([^!?\/][^\s>]*)[^>]*>/);
+    var head = rootTag ? rootTag[0] : '';
+    var code = (head.match(/resultCode\s*=\s*"([^"]*)"/) || [])[1] || '';
+    var desc = (head.match(/desc\s*=\s*"([^"]*)"/) || [])[1] || '';
+    return { code: code, desc: desc };
+  }
+
+  function parseKoulingInfo(xml) {
+    var r = xmlResult(xml);
+    if (r.code && r.code !== '0') {
+      // 口令里带提取码时服务端回 9188（原版 C139Kouling.kt:79），与直接分享同一类错误 → BAD_ARGS
+      throw {
+        code: /9188|密码|提取码/.test(r.code + r.desc) ? 'BAD_ARGS' : 'BLOCKED',
+        message: '139 口令查询失败：' + (r.desc || ('resultCode ' + r.code))
+      };
+    }
+    return { title: readTag(xml, 'lkName'), password: readTag(xml, 'password') };
+  }
+
+  function parseKoulingGeneral(xml) {
+    var r = xmlResult(xml);
+    if (r.code && r.code !== '0') {
+      throw { code: 'BLOCKED', message: '139 口令换链失败：' + (r.desc || ('resultCode ' + r.code)) };
+    }
+    var url = readTag(xml, 'url');
+    if (!url) throw { code: 'NOT_FOUND', message: '139 口令没有换出分享链接（口令失效或提取码不对）' };
+    return { shareUrl: url, linkId: readTag(xml, 'linkID'), title: readTag(xml, 'lkName') };
+  }
+
+  // ---------------------------------------------------------------- 139 接口
+
+  /** 匿名分享 POST：body 加密；响应解密（网关偶尔透传明文，按 JSON 兜底） */
+  async function sharePostAnonymous(url, plainBody) {
+    var body = b64encode(AES.encrypt(KEY_SHARE, AES.randomIv(), utf8Bytes(plainBody)));
+    var res = await rq({
+      url: url,
+      method: 'POST',
+      headers: {
+        'hcy-cool-flag': '1',
+        'x-deviceinfo': SHARE_X_DEVICEINFO,
+        'x-huawei-channelsrc': SHARE_X_CHANNEL,
+        'x-mm-source': SHARE_X_MM,
+        'Content-Type': 'application/json;charset=UTF-8',
+        'User-Agent': MOBILE_UA,
+        'Origin': 'https://yun.139.com',
+        'Referer': 'https://yun.139.com/',
+        'Accept': 'application/json, text/plain, */*'
+      },
+      body: body,
+      as: 'text',
+      timeoutSec: 25
+    });
+    return decodeShareJson(res, KEY_SHARE, '分享接口');
+  }
+
+  /** 分享直链 POST：body 加密 + mcloud-sign（按明文算）+ 可选 Authorization */
+  async function sharePostEncrypted(url, plainBody, authorization) {
+    var headers = {
+      'hcy-cool-flag': '1',
+      'x-deviceinfo': SHARE_X_DEVICEINFO,
+      'x-huawei-channelsrc': SHARE_X_CHANNEL,
+      'x-mm-source': SHARE_X_MM,
+      'mcloud-sign': signHeader(plainBody),
+      'Content-Type': 'application/json;charset=UTF-8',
+      'User-Agent': MOBILE_UA,
+      'Origin': 'https://yun.139.com',
+      'Referer': 'https://yun.139.com/',
+      'Accept': 'application/json, text/plain, */*'
+    };
+    if (authorization) headers['Authorization'] = authorization;
+    var body = b64encode(AES.encrypt(KEY_SHARE, AES.randomIv(), utf8Bytes(plainBody)));
+    var res = await rq({ url: url, method: 'POST', headers: headers, body: body, as: 'text', timeoutSec: 25 });
+    return decodeShareJson(res, KEY_SHARE, '直链接口');
+  }
+
+  async function decodeShareJson(res, key, what) {
+    var text = typeof res.body === 'string' ? res.body : JSON.stringify(res.body || '');
+    text = String(text).trim();
+    if (!text) throw { code: 'BLOCKED', message: what + '没有返回内容（HTTP ' + res.status + '）' };
+    if (text.charAt(0) === '{') return JSON.parse(text);
+    var plain;
+    try {
+      plain = await decryptText(text, key);
+    } catch (e) {
+      throw { code: 'BLOCKED', message: what + '响应解密失败（HTTP ' + res.status + '）：' + ((e && e.message) || e) };
+    }
+    try {
+      return JSON.parse(plain);
+    } catch (e) {
+      throw { code: 'BLOCKED', message: what + '响应不是 JSON（HTTP ' + res.status + '）' };
+    }
+  }
+
+  /** 口令 XML POST：请求/响应都用 AES-192，Content-Type 必须是 text/xml */
+  async function postShareCodeXml(url, plainXml, authorization) {
+    var dev = await deviceInfo();
+    var headers = {
+      'hcy-cool-flag': '1',
+      'type-factory': '0',
+      'Accept-Charset': 'UTF-8',
+      'Accept-Language': 'zh-CN',
+      'x-DeviceInfo': dev.appDeviceInfo,
+      'x-yun-client-info': dev.appDeviceInfo,
+      'x-yun-app-channel': APP_CHANNEL,
+      'x-huawei-channelSrc': APP_CHANNEL,
+      'x-MM-Source': APP_MM_SOURCE,
+      'x-SvcType': '1',
+      'x-NetType': '1',
+      'x-yun-user-agent': dev.appUserAgent,
+      'User-Agent': MOBILE_UA,
+      'Content-Type': 'text/xml; charset=UTF-8',
+      'Origin': 'https://yun.139.com',
+      'Referer': 'https://yun.139.com/'
+    };
+    if (authorization) headers['Authorization'] = authorization;
+    var res = await rq({
+      url: url,
+      method: 'POST',
+      headers: headers,
+      body: b64encode(AES.encrypt(KEY_CODE, AES.randomIv(), utf8Bytes(plainXml))),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var text = String(res.body || '').trim();
+    if (!text) throw { code: 'BLOCKED', message: '139 口令接口没有返回内容（HTTP ' + res.status + '）' };
+    if (text.charAt(0) === '<') return text;   // 网关透传明文
+    try {
+      return await decryptText(text, KEY_CODE);
+    } catch (e) {
+      throw { code: 'BLOCKED', message: '139 口令响应解密失败（HTTP ' + res.status + '）' };
+    }
+  }
+
+  /** 分享标题 + 明文提取码（匿名，JSON 明文） */
+  async function getOutLinkGeneral(linkId) {
+    var body = JSON.stringify({ getOutLinkGeneralReq: { linkID: linkId, isPasswd: 1, account: '' } });
+    try {
+      var json = await sharePostAnonymous(U_GENERAL, body);
+      if (json.resultCode && String(json.resultCode) !== '0') return { title: '', password: '' };
+      if (json.success === false) return { title: '', password: '' };
+      var arr = ((json.data || {}).getOutLinkGeneralResp || {}).outLinkGeneral || [];
+      var first = arr.length ? arr[0] : null;
+      return {
+        title: (first && first.lkName) || '',
+        password: (first && first.passwd) || ''
+      };
+    } catch (e) {
+      return { title: '', password: '' };
+    }
+  }
+
+  /** 列一页目录：合并 caLst（文件夹）与 coLst（文件/嵌套文件夹） */
+  async function listPage(linkId, passwd, pcaId, begin, end) {
+    var body = JSON.stringify({
+      getOutLinkInfoReq: {
+        account: '',
+        linkID: linkId,
+        passwd: passwd || '',
+        caSrt: 1,
+        coSrt: 1,
+        srtDr: 0,
+        bNum: begin,
+        pCaID: pcaId || 'root',
+        eNum: end
+      }
+    });
+    var json = await sharePostAnonymous(U_LIST, body);
+    var code = json.resultCode === undefined ? '' : String(json.resultCode);
+    if (code && code !== '0') throw mapShareError(code, json.desc);
+    if (json.success === false) throw mapShareError(code, json.desc);
+    var data = json.data || {};
+    var out = [];
+    var ca = data.caLst || [];
+    for (var i = 0; i < ca.length; i++) {
+      var it = ca[i] || {};
+      if (!it.caID) continue;
+      out.push({ fid: String(it.caID), name: it.caName || '', size: 0, isDir: true });
+    }
+    var co = data.coLst || [];
+    for (var j = 0; j < co.length; j++) {
+      var f = co[j] || {};
+      if (!f.coID) continue;
+      out.push({
+        fid: String(f.coID),
+        name: f.coName || '',
+        size: Number(f.coSize || 0),
+        isDir: f.isdir === true || Number(f.coType) === 2
+      });
+    }
+    return { items: out, coCount: co.length };
+  }
+
+  async function listAll(linkId, passwd, pcaId) {
+    var all = [];
+    for (var page = 0; page < MAX_PAGES; page++) {
+      var begin = page * PAGE_SIZE + 1;
+      var r = await listPage(linkId, passwd, pcaId, begin, begin + PAGE_SIZE - 1);
+      all = all.concat(r.items);
+      // 分页只对 coLst 生效（caLst 是整份返回的文件夹列表），所以按 coLst 条数判断是否还有下一页
+      if (r.coCount < PAGE_SIZE) break;
+    }
+    // 文件夹在前（原版列表也是这个顺序）
+    all.sort(function (a, b) {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      return 0;
+    });
+    return all;
+  }
+
+  async function getDownloadLink(coId, linkId, account, authorization) {
+    var body = JSON.stringify({
+      dlFromOutLinkReqV3: {
+        account: account,
+        linkID: linkId,
+        coIDLst: { item: [coId] },
+        commonAccountInfo: { account: account, accountType: 1 }
+      }
+    });
+    var json = await sharePostEncrypted(U_LINK, body, authorization);
+    var code = json.resultCode === undefined ? '' : String(json.resultCode);
+    if (code && code !== '0') throw mapShareError(code, json.desc);
+    if (json.success === false) throw mapShareError(code, json.desc);
+    var url = (json.data || {}).redrUrl || '';
+    if (!url) throw { code: 'BLOCKED', message: '139 没有返回直链（分享失效、风控或该文件需转存）' };
+    return { url: url, size: Number((json.data || {}).coSize || 0) };
+  }
+
+  /** 139 错误码 → 统一错误码（9188 提取码、9530 设备头/风控、01000019 解密） */
+  function mapShareError(code, desc) {
+    var text = String(desc || '') || ('resultCode ' + code);
+    if (/不存在|已失效|已删除|过期|not\s*exist|invalid/i.test(text)) return { code: 'NOT_FOUND', message: '139 分享打不开：' + text };
+    if (/鉴权|登录|login|unauthor/i.test(text)) return { code: 'NEED_LOGIN', message: '139 要求登录态：' + text };
+    // 9188 = 分享设有提取码 / 提取码不对，属于调用方参数问题（原版 C139Api.kt:162,297 的语义），归 BAD_ARGS
+    if (/9188|提取码|密码|passwd/i.test(text)) return { code: 'BAD_ARGS', message: '139 分享需要提取码或提取码不对：' + text };
+    if (/9530|风控|频繁|拒绝|denied/i.test(text)) return { code: 'BLOCKED', message: '139 拒绝了请求（设备头/风控）：' + text };
+    return { code: 'BLOCKED', message: '139 接口失败：' + text };
+  }
+
+  // ---------------------------------------------------------------- 签名（对齐 C139Api.calSign / signHeader）
+
+  function signHeader(plainBody) {
+    var d = new Date();
+    var ts = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' +
+      pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+    var pool = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    var rand = '';
+    for (var i = 0; i < 16; i++) rand += pool.charAt(Math.floor(Math.random() * pool.length));
+    return ts + ',' + rand + ',' + calSign(plainBody, ts, rand);
+  }
+
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+  /** body' 单字符 ASCII 升序 → base64 → md5(base64)+md5("ts:rand") → md5 → 大写 */
+  function calSign(bodyJson, ts, rand) {
+    var encoded = encodeURIComponent(bodyJson).replace(/~/g, '%7E');
+    // encodeURIComponent 的结果与 Kotlin 的 encodeURIComponent 一致（空格 %20、! ' ( ) * 不转义），仅 ~ 需补成 %7E
+    var chars = encoded.split('').sort(function (a, b) { return a.charCodeAt(0) - b.charCodeAt(0); }).join('');
+    var b64 = b64encode(utf8Bytes(chars));
+    var res = md5(b64) + md5(ts + ':' + rand);
+    return md5(res).toUpperCase();
+  }
+
+  // ---------------------------------------------------------------- 登录态
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  function cookieOf(session) {
+    if (!session) return '';
+    var raw = session.cookie || session.cookies || session.Cookie || '';
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object') {
+      return Object.keys(raw).map(function (k) { return k + '=' + raw[k]; }).join('; ');
+    }
+    return '';
+  }
+
+  /** Cookie 里取 authorization（形如 "Basic cGM6..."） */
+  function authOf(cookie) {
+    if (!cookie) return '';
+    var parts = String(cookie).split(';');
+    for (var i = 0; i < parts.length; i++) {
+      var kv = parts[i].trim();
+      if (kv.indexOf('authorization=') === 0) {
+        var v = kv.substring('authorization='.length);
+        if (v) return v;
+      }
+    }
+    return '';
+  }
+
+  /** 完整账号：ORCHES-I-ACCOUNT-ENCRYPT(base64) → authorization(pc:账号:token) → Login_UserNumber */
+  function accountOf(cookie, authorization) {
+    if (cookie) {
+      var parts = String(cookie).split(';');
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].trim();
+        if (kv.indexOf('ORCHES-I-ACCOUNT-ENCRYPT=') === 0) {
+          var b64 = kv.substring('ORCHES-I-ACCOUNT-ENCRYPT='.length);
+          try {
+            var decoded = utf8Decode(b64decode(b64));
+            if (decoded) return decoded;
+          } catch (e) { /* 继续兜底 */ }
+        }
+      }
+    }
+    if (authorization) {
+      try {
+        var body = utf8Decode(b64decode(String(authorization).replace(/^Basic\s*/i, '').trim()));
+        var seg = body.split(':');
+        if (seg.length > 1 && seg[1]) return seg[1];
+      } catch (e) { /* 继续兜底 */ }
+    }
+    if (cookie) {
+      var p2 = String(cookie).split(';');
+      for (var j = 0; j < p2.length; j++) {
+        var kv2 = p2[j].trim();
+        if (kv2.indexOf('Login_UserNumber=') === 0) {
+          var v = kv2.substring('Login_UserNumber='.length);
+          if (v) return v;
+        }
+      }
+    }
+    return '';
+  }
+
+  // ---------------------------------------------------------------- 设备信息（对齐 C139DeviceInfo.kt）
+
+  /**
+   * 口令 XML 接口的 x-DeviceInfo。原版从系统 API 读厂商/型号/分辨率，并持久化一个随机安装 ID；
+   * 插件侧没有写设置的 API（mustard.setting 只读），因此：优先用设置里的 device_id，
+   * 否则把 mustard.device() 的本机字段做一次 md5 得到稳定的 32 位十六进制（同一台设备每次一致）。
+   */
+  async function deviceInfo() {
+    var dev = {};
+    try {
+      var r = mustard.device({ fields: ['manufacturer', 'brand', 'model', 'osVersion', 'sdk', 'screenW', 'screenH', 'androidId'] });
+      if (r && typeof r.then === 'function') r = await r;
+      dev = r && typeof r === 'object' ? r : {};
+    } catch (e) { dev = {}; }
+
+    var manufacturer = clean(dev.manufacturer || dev.brand || 'Android');
+    var model = clean(dev.model || 'Android Device');
+    var osVersion = clean(dev.osVersion || String(dev.sdk || ''));
+    var sw = Number(dev.screenW || 0);
+    var sh = Number(dev.screenH || 0);
+    var screen = sw > 0 && sh > 0 ? sw + 'X' + sh : '360X444';
+    var lang = clean((navigator.language || 'zh').split('-')[0] || 'zh');
+
+    var saved = '';
+    try { saved = String(mustard.setting('device_id') || '').trim(); } catch (e) { saved = ''; }
+    var deviceId = /^[0-9a-fA-F]{32}$/.test(saved)
+      ? saved.toLowerCase()
+      : md5('c139|' + (dev.androidId || '') + '|' + manufacturer + '|' + model + '|' + osVersion);
+
+    var appDeviceInfo = '1|127.0.0.1|1|' + APP_VERSION + '|' + manufacturer + '|' + model + '|' + deviceId +
+      '|02-00-00-00-00-00|android ' + osVersion + '|' + screen + '|' + lang + '||||' + APP_MM_SOURCE + '|0|';
+    return {
+      deviceId: deviceId,
+      appDeviceInfo: appDeviceInfo,
+      appUserAgent: 'android|' + model + '|android ' + osVersion + '|mCloud' + APP_VERSION + '-' + APP_MM_SOURCE
+    };
+  }
+
+  function clean(v) { return String(v).replace(/[|\n\r]/g, ' ').trim(); }
+
+  // ---------------------------------------------------------------- 宿主请求
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'BLOCKED', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'BLOCKED', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  // ---------------------------------------------------------------- 加密（AES-CBC / base64 / gzip / md5）
+
+  function utf8Bytes(s) {
+    if (typeof TextEncoder !== 'undefined') return Array.from(new TextEncoder().encode(String(s)));
+    var out = [], i, c;
+    for (i = 0; i < s.length; i++) {
+      c = s.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return out;
+  }
+
+  function utf8Decode(bytes) {
+    if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+    return new TextDecoderLite().decode(bytes);
+  }
+
+  function TextDecoderLite() { this.decode = function (bytes) {
+    var s = '', i = 0;
+    while (i < bytes.length) {
+      var b = bytes[i++];
+      if (b < 0x80) s += String.fromCharCode(b);
+      else if (b >= 0xc0 && b < 0xe0) s += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i++] & 0x3f));
+      else if (b >= 0xe0 && b < 0xf0) s += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f));
+      else s += String.fromCharCode(0xfffd);
+    }
+    return s;
+  }; }
+
+  var B64C = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+  function b64encode(bytes) {
+    var out = '', i = 0;
+    for (; i + 2 < bytes.length; i += 3) {
+      var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out += B64C.charAt((n >> 18) & 63) + B64C.charAt((n >> 12) & 63) + B64C.charAt((n >> 6) & 63) + B64C.charAt(n & 63);
+    }
+    var rest = bytes.length - i;
+    if (rest === 1) {
+      var n1 = bytes[i] << 16;
+      out += B64C.charAt((n1 >> 18) & 63) + B64C.charAt((n1 >> 12) & 63) + '==';
+    } else if (rest === 2) {
+      var n2 = (bytes[i] << 16) | (bytes[i + 1] << 8);
+      out += B64C.charAt((n2 >> 18) & 63) + B64C.charAt((n2 >> 12) & 63) + B64C.charAt((n2 >> 6) & 63) + '=';
+    }
+    return out;
+  }
+
+  function b64decode(str) {
+    var clean = String(str).replace(/[^\w+/=]/g, '');
+    var out = [], buf = 0, bits = 0, i, idx, ch;
+    for (i = 0; i < clean.length; i++) {
+      ch = clean.charAt(i);
+      if (ch === '=') break;
+      idx = B64C.indexOf(ch);
+      if (idx < 0) continue;
+      buf = (buf << 6) | idx;
+      bits += 6;
+      if (bits >= 8) { bits -= 8; out.push((buf >> bits) & 0xff); }
+    }
+    return out;
+  }
+
+  /** base64(IV‖密文) → 明文；解密后若是 gzip 先解压（alist YunCrypto 同款） */
+  async function decryptText(b64, key) {
+    var raw = b64decode(b64);
+    if (raw.length < 17) throw new Error('密文长度不足');
+    var plain = AES.decrypt(key, raw.slice(0, 16), raw.slice(16));
+    if (plain.length > 2 && plain[0] === 0x1f && plain[1] === 0x8b) plain = await gunzip(plain);
+    return utf8Decode(plain);
+  }
+
+  async function gunzip(bytes) {
+    if (typeof DecompressionStream === 'undefined' || typeof Response === 'undefined') {
+      throw new Error('该 WebView 不支持 DecompressionStream，无法解开 gzip 响应');
+    }
+    var stream = new Response(new Uint8Array(bytes)).body.pipeThrough(new DecompressionStream('gzip'));
+    var buf = await new Response(stream).arrayBuffer();
+    return Array.from(new Uint8Array(buf));
+  }
+
+  // ---- AES（128/192/256-bit 通用，CBC + PKCS7）----
+  var AES = (function () {
+    var sbox = new Array(256), rsbox = new Array(256), RCON = [];
+    function xt(a) { return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff; }
+    function mul(a, b) { var r = 0; while (b) { if (b & 1) r ^= a; a = xt(a); b >>= 1; } return r & 0xff; }
+    (function init() {
+      var i, j, inv, s, x;
+      for (i = 0; i < 256; i++) {
+        inv = 0;
+        if (i) { for (j = 1; j < 256; j++) { if (mul(i, j) === 1) { inv = j; break; } } }
+        s = inv; x = inv;
+        for (j = 1; j <= 4; j++) { x = ((x << 1) | (x >> 7)) & 0xff; s ^= x; }
+        s ^= 0x63;
+        sbox[i] = s;
+        rsbox[s] = i;
+      }
+      var r = 1;
+      for (i = 0; i < 14; i++) { RCON[i] = r; r = xt(r); }
+    })();
+
+    function expandKey(key) {
+      var nk = key.length / 4, nr = nk + 6, w = [], i;
+      for (i = 0; i < nk; i++) {
+        w[i] = ((key[4 * i] << 24) | (key[4 * i + 1] << 16) | (key[4 * i + 2] << 8) | key[4 * i + 3]) >>> 0;
+      }
+      for (i = nk; i < 4 * (nr + 1); i++) {
+        var t = w[i - 1];
+        if (i % nk === 0) {
+          t = ((t << 8) | (t >>> 24)) >>> 0;
+          t = ((sbox[(t >>> 24) & 0xff] << 24) | (sbox[(t >>> 16) & 0xff] << 16) |
+            (sbox[(t >>> 8) & 0xff] << 8) | sbox[t & 0xff]) >>> 0;
+          t = (t ^ (RCON[i / nk - 1] << 24)) >>> 0;
+        } else if (nk > 6 && i % nk === 4) {
+          t = ((sbox[(t >>> 24) & 0xff] << 24) | (sbox[(t >>> 16) & 0xff] << 16) |
+            (sbox[(t >>> 8) & 0xff] << 8) | sbox[t & 0xff]) >>> 0;
+        }
+        w[i] = (w[i - nk] ^ t) >>> 0;
+      }
+      return { w: w, nr: nr };
+    }
+
+    function addRoundKey(s, w, round) {
+      for (var c = 0; c < 4; c++) {
+        var word = w[4 * round + c];
+        s[4 * c] ^= (word >>> 24) & 0xff;
+        s[4 * c + 1] ^= (word >>> 16) & 0xff;
+        s[4 * c + 2] ^= (word >>> 8) & 0xff;
+        s[4 * c + 3] ^= word & 0xff;
+      }
+    }
+    function subBytes(s, box) { for (var i = 0; i < 16; i++) s[i] = box[s[i]]; }
+    function shiftRows(s) {
+      var t;
+      t = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = t;
+      t = s[2]; s[2] = s[10]; s[10] = t;
+      t = s[6]; s[6] = s[14]; s[14] = t;
+      t = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = t;
+    }
+    function invShiftRows(s) {
+      var t;
+      t = s[13]; s[13] = s[9]; s[9] = s[5]; s[5] = s[1]; s[1] = t;
+      t = s[2]; s[2] = s[10]; s[10] = t;
+      t = s[6]; s[6] = s[14]; s[14] = t;
+      t = s[3]; s[3] = s[7]; s[7] = s[11]; s[11] = s[15]; s[15] = t;
+    }
+    function mixColumns(s) {
+      for (var c = 0; c < 4; c++) {
+        var i = 4 * c, a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+        s[i] = mul(a0, 2) ^ mul(a1, 3) ^ a2 ^ a3;
+        s[i + 1] = a0 ^ mul(a1, 2) ^ mul(a2, 3) ^ a3;
+        s[i + 2] = a0 ^ a1 ^ mul(a2, 2) ^ mul(a3, 3);
+        s[i + 3] = mul(a0, 3) ^ a1 ^ a2 ^ mul(a3, 2);
+      }
+    }
+    function invMixColumns(s) {
+      for (var c = 0; c < 4; c++) {
+        var i = 4 * c, a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+        s[i] = mul(a0, 14) ^ mul(a1, 11) ^ mul(a2, 13) ^ mul(a3, 9);
+        s[i + 1] = mul(a0, 9) ^ mul(a1, 14) ^ mul(a2, 11) ^ mul(a3, 13);
+        s[i + 2] = mul(a0, 13) ^ mul(a1, 9) ^ mul(a2, 14) ^ mul(a3, 11);
+        s[i + 3] = mul(a0, 11) ^ mul(a1, 13) ^ mul(a2, 9) ^ mul(a3, 14);
+      }
+    }
+    function encryptBlock(ks, block) {
+      var s = block.slice(0), round;
+      addRoundKey(s, ks.w, 0);
+      for (round = 1; round < ks.nr; round++) {
+        subBytes(s, sbox); shiftRows(s); mixColumns(s); addRoundKey(s, ks.w, round);
+      }
+      subBytes(s, sbox); shiftRows(s); addRoundKey(s, ks.w, ks.nr);
+      return s;
+    }
+    function decryptBlock(ks, block) {
+      var s = block.slice(0), round;
+      addRoundKey(s, ks.w, ks.nr);
+      for (round = ks.nr - 1; round > 0; round--) {
+        invShiftRows(s); subBytes(s, rsbox); addRoundKey(s, ks.w, round); invMixColumns(s);
+      }
+      invShiftRows(s); subBytes(s, rsbox); addRoundKey(s, ks.w, 0);
+      return s;
+    }
+
+    function pad(data) {
+      var n = 16 - (data.length % 16);
+      var out = data.slice(0);
+      for (var i = 0; i < n; i++) out.push(n);
+      return out;
+    }
+    function unpad(data) {
+      var n = data[data.length - 1];
+      if (n < 1 || n > 16 || n > data.length) return data;
+      return data.slice(0, data.length - n);
+    }
+
+    /**
+     * AES-CBC 加密，返回 **IV(16B) ‖ 密文** —— 139 的线上格式是 base64(IV‖CT)，
+     * 少拼 IV 会把第一个密文块当 IV 用，整段解出来是错位的（服务端只会回参数/解密错误）。
+     */
+    function encrypt(keyStr, iv, dataBytes) {
+      var ks = expandKey(utf8Bytes(keyStr));
+      var data = pad(dataBytes), out = [], prev = iv.slice(0), i, j, block, mixed;
+      for (i = 0; i < 16; i++) out.push(iv[i] & 0xff);
+      for (i = 0; i < data.length; i += 16) {
+        block = [];
+        for (j = 0; j < 16; j++) block[j] = data[i + j] ^ prev[j];
+        mixed = encryptBlock(ks, block);
+        for (j = 0; j < 16; j++) out.push(mixed[j]);
+        prev = mixed;
+      }
+      return out;
+    }
+
+    function decrypt(keyStr, iv, cipherBytes) {
+      var ks = expandKey(utf8Bytes(keyStr));
+      var out = [], prev = iv.slice(0), i, j, block, plain;
+      for (i = 0; i + 15 < cipherBytes.length; i += 16) {
+        block = cipherBytes.slice(i, i + 16);
+        plain = decryptBlock(ks, block);
+        for (j = 0; j < 16; j++) out.push(plain[j] ^ prev[j]);
+        prev = block;
+      }
+      return unpad(out);
+    }
+
+    function randomIv() {
+      var out = [];
+      for (var i = 0; i < 16; i++) out.push(Math.floor(Math.random() * 256));
+      return out;
+    }
+
+    return { encrypt: encrypt, decrypt: decrypt, randomIv: randomIv };
+  })();
+
+  // ---- MD5（mcloud-sign 用）----
+  function md5(input) {
+    var bytes = typeof input === 'string' ? utf8Bytes(input) : input;
+    var msgLen = bytes.length;
+    var bitLen = msgLen * 8;
+    var padded = bytes.slice(0);
+    padded.push(0x80);
+    while (padded.length % 64 !== 56) padded.push(0);
+    for (var i = 0; i < 4; i++) padded.push((bitLen >>> (8 * i)) & 0xff);
+    for (i = 4; i < 8; i++) padded.push(0);
+
+    var a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    var S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+    var K = [];
+    for (i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+
+    for (var off = 0; off < padded.length; off += 64) {
+      var M = [];
+      for (i = 0; i < 16; i++) {
+        M[i] = (padded[off + 4 * i] | (padded[off + 4 * i + 1] << 8) |
+          (padded[off + 4 * i + 2] << 16) | (padded[off + 4 * i + 3] << 24)) >>> 0;
+      }
+      var A = a0, B = b0, C = c0, D = d0;
+      for (i = 0; i < 64; i++) {
+        var F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        F = (F + A + K[i] + M[g]) >>> 0;
+        A = D; D = C; C = B;
+        B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    return wordsToHex([a0, b0, c0, d0]);
+  }
+
+  function wordsToHex(words) {
+    var out = '';
+    for (var i = 0; i < words.length; i++) {
+      for (var j = 0; j < 4; j++) {
+        var b = (words[i] >>> (8 * j)) & 0xff;
+        out += (b < 16 ? '0' : '') + b.toString(16);
+      }
+    }
+    return out;
+  }
+})();
+</script>
+<body>
+  <p id="status" style="font:14px/1.5 -apple-system,'PingFang SC',sans-serif;color:#666;padding:12px">正在解析…</p>
+</body>

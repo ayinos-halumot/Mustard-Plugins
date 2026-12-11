@@ -1,0 +1,40 @@
+{
+  "id": "douyin",
+  "name": "抖音",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "抖音：短链/长链识别后取 iesdouyin 分享页 SSR 的 window._ROUTER_DATA（先注册匿名 ttwid），视频走 aweme/v1/play 逐档探测（1080p/720p/540p/360p，按体积取最大、playwm→play 去水印），图文逐张取原图；无数据时换一枚 ttwid 重试一次",
+  "author": "Mustard",
+  "match": [
+    "^https?://v\\.douyin\\.com/[A-Za-z0-9_\\-]+",
+    "^https?://jx\\.douyin\\.com/[A-Za-z0-9_\\-]+",
+    "^https?://(www\\.)?douyin\\.com/(video|note)/\\d{10,}",
+    "^https?://(www\\.)?douyin\\.com/[^\\s]*[?&]modal_id=\\d{10,}",
+    "^https?://(www\\.)?iesdouyin\\.com/share/(slides|video|note)/\\d{10,}",
+    "^https?://m\\.douyin\\.com/share/(slides|video|note)/\\d{10,}",
+    "^https?://jingxuan\\.douyin\\.com/m/(slides|video|note)/\\d{10,}"
+  ],
+  "permissions": [
+    "request:*.douyin.com",
+    "request:*.iesdouyin.com",
+    "request:*.snssdk.com",
+    "request:*.douyinpic.com",
+    "request:*.douyinvod.com",
+    "request:*.byteimg.com",
+    "request:*.bytedance.com",
+    "session",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+  "timeoutSec": 40,
+  "settings": [
+    {
+      "key": "probeRatios",
+      "label": "按体积探测无水印最高画质（4 次 HEAD；关掉直接用 720p playwm→play）",
+      "type": "switch",
+      "default": "true"
+    }
+  ]
+}

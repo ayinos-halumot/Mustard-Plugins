@@ -1,0 +1,534 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UC 网盘插件</title>
+</head>
+<body>
+<script>
+/**
+ * 宿主 facade 垫片。
+ *
+ * 宿主（Mustard/PluginRuntime.kt）只往 WebView 挂了 `window.mustardNative.*`，参数与返回值都是 JSON 字符串；
+ * 插件规范写的是 `mustard.request({...})` / `mustard.finish({...})`（对象入、对象出）。
+ * 这里补上这层转换：同步返回，因而 `await` 也是对的。
+ * 若宿主已注入 facade（返回 Promise），本段因 `window.mustard` 已存在而整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * UC 网盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>[&pwd=<提取码>][&pdir=<父目录 fid>]
+ *     → { ok:true, drive:'uc', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<文件 fid>[&pwd=][&pdir=<所在目录 fid>]
+ *     → { ok:true, url, headers, filename?, size?, notice? }
+ *   失败 → { ok:false, error:{ code:'NEED_LOGIN'|'NOT_FOUND'|'BAD_ARGS'|'BLOCKED'|'UNSUPPORTED', message } }
+ *
+ * 逐条对齐 YunX 原版（Mustard/app/src/main/kotlin/com/mustard/app/data/network/UCApi.kt + UCConstants.kt
+ * + data/repository/UCResolveRepository.kt）：
+ *   1) POST https://pc-api.uc.cn/1/clouddrive/share/sharepage/token?pr=UCBrowser&fr=pc
+ *      body { pwd_id, passcode, share_for_transfer:true }  → data.stoken / data.title   （原版 getShareToken）
+ *   2) GET  https://pc-api.uc.cn/1/clouddrive/transfer_share/detail?entry=ft&fr=pc&pr=UCBrowser
+ *      &pwd_id&pdir_fid&fetch_file_list=1&passcode=&_page&_size&_fetch_total=1&_fetch_task=1&_fetch_share=1&_sort=&stoken
+ *      → data.list（兼容 data.detail_info.list）；字段 file_name / size / dir / share_fid_token
+ *      （原版 listFiles 就走这条，注释写明「share_fid_token 与 stoken 绑定，download 才能过校验」）
+ *   3) POST https://pc-api.uc.cn/1/clouddrive/file/download?entry=ft&fr=pc&pr=UCBrowser
+ *      body { fids:[fid], pwd_id, stoken, fids_token:[share_fid_token] } → data[0].download_url
+ *      · 登录态：Cookie(__pus/__puus) + 浏览器 UA
+ *      · 游客态：uc-cloud-drive 客户端 UA + Sec-Ch-Ua，响应 Set-Cookie 的 __pugs 必须带给 CDN
+ *        （原版 getGuestShareDownloadLink；缺 __pugs 时 OSS 直链 403 RequestDeniedByCallback）
+ *   4) 视频（登录态）：GET share/sharepage/video_preview?pwd_id&stoken&fid&fid_token
+ *      → data.play_info.url 原画直链（走播放回调 checkplay，不被换成会员宣传片）——原版 getVideoPreview
+ *   5) 直链请求头按原版 buildDownloadHeaders 的 UC 分支：Referer/Origin = https://drive.uc.cn
+ *      （缺 Referer 会被 Callback 限速到 ~100KB/s）
+ *
+ * 子目录：原版 ShareSession.dirFid = pdir_fid，这里用 ?pdir=（缺省 0=根）。
+ * direct 未给 pdir 时按「根 → 逐层目录」广度搜索定位 fid（上限 40 个目录），
+ * 因为 share_fid_token 只在它自己那一层目录的列表响应里下发。
+ */
+(async function () {
+  'use strict';
+
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+  var GUEST_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
+    'uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch';
+  var GUEST_SEC_CH_UA = '"Not=A?Brand";v="99", "Chromium";v="100", "Google Chrome";v="100"';
+  var WEB_ORIGIN = 'https://drive.uc.cn';
+  var DOWNLOAD_REFERER = 'https://drive.uc.cn/';
+  var API = 'https://pc-api.uc.cn';
+
+  var URL_TOKEN = API + '/1/clouddrive/share/sharepage/token?pr=UCBrowser&fr=pc';
+  var URL_TRANSFER_DETAIL = API + '/1/clouddrive/transfer_share/detail?entry=ft&fr=pc&pr=UCBrowser';
+  var URL_DOWNLOAD = API + '/1/clouddrive/file/download?entry=ft&fr=pc&pr=UCBrowser';
+  var URL_VIDEO_PREVIEW = API + '/1/clouddrive/share/sharepage/video_preview?pr=UCBrowser&fr=h5';
+
+  var PAGE_SIZE = 50;        // 原版 listFiles 用 50
+  var MAX_PAGES = 20;        // 单目录最多翻多少页
+  var MAX_SCAN_DIRS = 40;    // direct 定位 fid 时最多扫多少个目录
+  // 全局请求预算：列目录与 BFS 定位共用一份配额（原版只按单目录封顶，40 目录 × 20 页 = 最坏 800 次请求，
+  // 会一直跑在宿主 40s 超时边缘）。超预算立刻停手，返回预算内找到的最好结果并带 notice。
+  var MAX_TOTAL_PAGES = 30;
+  var VIDEO_EXT = /\.(mp4|mkv|mov|avi|webm|flv|wmv|rmvb|ts|m3u8)$/i;
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var share = q.get('url') || '';
+  var fidArg = q.get('fid') || '';
+  var pdirArg = q.get('pdir') || q.get('dir') || '';
+
+  if (!share) return fail('BAD_ARGS', '缺少 url（UC 分享链接）');
+  var shareId = shareIdOf(share);
+  if (!shareId) return fail('BAD_ARGS', '不是 UC 分享链接，取不到 /s/<分享码>：' + share);
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+  try {
+    var session = await getSession();
+    var cookie = cookieOf(session);
+    var passcode = passcodeOf(share, q);
+    var loggedIn = hasLoginCookie(cookie);
+
+    if (action === 'list') {
+      var token = await shareToken(shareId, passcode, cookie);
+      var budget = newBudget();
+      var files = await listAll(shareId, token.stoken, cookie, pdirArg || '0', budget);
+      var listOut = {
+        ok: true,
+        drive: 'uc',
+        shareId: shareId,
+        title: token.title || '',
+        files: files.map(function (f) {
+          return { fid: f.fid, name: f.name, size: f.size, isDir: f.isDir };
+        })
+      };
+      if (budget.exhausted) listOut.notice = budgetNotice(budget);
+      done(listOut);
+      return;
+    }
+
+    // ---------- direct ----------
+    var token2 = await shareToken(shareId, passcode, cookie);
+    var found = await findFile(shareId, token2.stoken, cookie, fidArg, pdirArg);
+    var target = found.file;
+    if (!target) {
+      return fail('NOT_FOUND', '分享里找不到 fid=' + fidArg + ' 的文件（若在子目录里，请带 ?pdir=<父目录 fid>）',
+        found.notice ? { notice: found.notice } : undefined);
+    }
+    if (target.isDir) return fail('BAD_ARGS', '这是文件夹，不是文件：' + target.name);
+
+    var link = null;
+    if (loggedIn && VIDEO_EXT.test(target.name)) {
+      link = await videoPreview(shareId, token2.stoken, cookie, target.fid, target.fidToken);
+    }
+    if (!link) link = await shareDownload(shareId, token2.stoken, cookie, target, loggedIn);
+
+    var out = { ok: true, drive: 'uc', url: link.url, filename: link.filename || target.name, size: link.size || target.size, headers: link.headers };
+    var notes = [];
+    if (found.notice) notes.push(found.notice);
+    if (link.notice) notes.push(link.notice);
+    if (notes.length) out.notice = notes.join('；');
+    done(out);
+    return;
+  } catch (e) {
+    if (finished) return;
+    fail((e && e.code) || 'NOT_FOUND', (e && e.message) || 'UC 解析失败');
+  }
+
+  // ------------------------------------------------------------------ 链接与提取码
+
+  function shareIdOf(link) {
+    var m = String(link).match(/drive\.uc\.cn\/s\/([0-9A-Za-z_-]+)/i);
+    return m ? m[1] : '';
+  }
+
+  /** 提取码：优先 ?pwd=/?passcode=，其次链接自带 pwd，最后分享文案里的「提取码：xxxx」 */
+  function passcodeOf(link, params) {
+    var v = params.get('pwd') || params.get('passcode') || '';
+    if (v) return String(v).replace(/[^0-9A-Za-z]/g, '');
+    try {
+      var u = new URL(link);
+      v = u.searchParams.get('pwd') || u.searchParams.get('passcode') || '';
+      if (v) return String(v).replace(/[^0-9A-Za-z]/g, '');
+    } catch (e) { /* ignore */ }
+    var m = String(link).match(/[?&#](?:pwd|passcode|password)=([0-9A-Za-z]{4,8})/);
+    if (m) return m[1];
+    m = String(link).match(/(?:提取码|访问码|密码)[：:]\s*([0-9A-Za-z]{4,8})/);
+    return m ? m[1] : '';
+  }
+
+  // ------------------------------------------------------------------ 会话
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  /** 约定 session.cookie；兼容 cookie 对象 / __pus 等散字段 */
+  function cookieOf(session) {
+    if (!session) return '';
+    var raw = session.cookie || session.cookies || session.Cookie || '';
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object') {
+      return Object.keys(raw).map(function (k) { return k + '=' + raw[k]; }).join('; ');
+    }
+    var keys = Object.keys(session).filter(function (k) { return /^(__pus|__puus|__puus_expire|__uid|__kp)$/.test(k); });
+    return keys.length ? keys.map(function (k) { return k + '=' + session[k]; }).join('; ') : '';
+  }
+
+  /** UCConstants.isValidCookie：缺 __pus 或 __puus 即视为未登录 */
+  function hasLoginCookie(cookie) {
+    return /(^|;\s*)__pus=/.test(cookie) && /(^|;\s*)__puus=/.test(cookie);
+  }
+
+  // ------------------------------------------------------------------ HTTP
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'BLOCKED', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'BLOCKED', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(text) {
+    if (text && typeof text === 'object') return text;
+    try { return JSON.parse(text || ''); } catch (e) { return null; }
+  }
+
+  function num(v) {
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function enc(v) {
+    return encodeURIComponent(String(v == null ? '' : v));
+  }
+
+  /** 宿主把 Set-Cookie 归一化成 headers['set-cookie']（多值以 '; ' 连接） */
+  function setCookieText(headers) {
+    if (!headers) return '';
+    return String(headers['set-cookie'] || headers['Set-Cookie'] || '');
+  }
+
+  /** 从 Set-Cookie 里取游客态 __pugs，拼成可直接当 Cookie 头的串 */
+  function pugsOf(headers) {
+    var text = setCookieText(headers);
+    if (!text) return '';
+    var parts = text.split(/;\s*/);
+    for (var i = 0; i < parts.length; i++) {
+      var kv = parts[i].trim();
+      if (kv.indexOf('__pugs=') === 0 && kv.length > 7) return kv;
+    }
+    return '';
+  }
+
+  /** 错误码 → 统一错误码（码值来自原版 getGuestShareDownloadLink 的 guestErrorMessage 与实测） */
+  function apiError(json, status) {
+    var code = json ? num(json.code) : null;
+    var st = json ? num(json.status) : null;
+    var eff = code !== null && code !== 0 ? code : st;
+    var msg = (json && (json.message || json.error)) || '';
+
+    if (eff === 31001) return { message: '该分享需要登录 UC 网盘后才能下载（errno=31001）', code: 'NEED_LOGIN' };
+    // 23018 = 游客态大小上限：官方提示就是「登录后再取」（原版 UCApi.kt:475 e2_uc_guest_size_limit），
+    // 属于「需要登录才能继续」，不是封禁/风控 → NEED_LOGIN
+    if (eff === 23018) return { code: 'NEED_LOGIN', message: '该文件超出游客可获取的大小上限，请先登录 UC 网盘再下载（errno=23018）' };
+    if (eff === 14001 || eff === 41006) {
+      return { code: 'NOT_FOUND', message: (eff === 14001 ? '分享链接不存在或已失效' : '分享不存在') + '（errno=' + eff + '）' };
+    }
+    if (eff === 41020) return { code: 'NOT_FOUND', message: '文件令牌已过期，请重新解析分享（errno=41020）' };
+    if (eff === 41004 || eff === 41008 || eff === 41010) return { code: 'BAD_ARGS', message: '分享需要提取码或提取码错误（errno=' + eff + '）' };
+    if (eff === 40010 || eff === 40001) return { code: 'BAD_ARGS', message: '参数错误：' + (msg || ('errno=' + eff)) };
+    if (/登录|login|unauthor/i.test(msg)) return { code: 'NEED_LOGIN', message: 'UC 登录态失效：' + msg };
+    if (status === 429) return { code: 'BLOCKED', message: '请求过于频繁（HTTP 429），请稍后重试' };
+    if (!json) return { code: 'BLOCKED', message: 'UC 返回了非 JSON 响应（HTTP ' + status + '），可能触发风控或分享已失效' };
+    return { code: 'NOT_FOUND', message: 'UC 接口返回失败：' + (msg || ('status=' + st)) + (eff ? '（errno=' + eff + '）' : '') };
+  }
+
+  // ------------------------------------------------------------------ 接口
+
+  /** 原版 getShareToken：body 为 pwd_id/passcode/share_for_transfer */
+  async function shareToken(sid, passcode, cookie) {
+    var h = { 'User-Agent': UA, 'Content-Type': 'application/json', 'Accept': 'application/json, text/plain, */*' };
+    if (cookie) h['Cookie'] = cookie;
+    var res = await rq({
+      url: URL_TOKEN,
+      method: 'POST',
+      headers: h,
+      body: JSON.stringify({ pwd_id: sid, passcode: passcode || '', share_for_transfer: true }),
+      as: 'text',
+      timeoutSec: 20
+    });
+    var json = parseJson(res.body);
+    if (!json) throw apiError(null, res.status);
+    var data = json.data || {};
+    if (data.stoken) {
+      return { shareId: sid, stoken: String(data.stoken), title: String(data.title || ''), firstFid: String(data.first_fid || '') };
+    }
+    throw apiError(json, res.status);
+  }
+
+  /** 原版 getTransferShareFiles：GET + query 带 stoken，返回 share_fid_token */
+  async function listPage(sid, stoken, cookie, pdirFid, page) {
+    var url = URL_TRANSFER_DETAIL +
+      '&pwd_id=' + enc(sid) +
+      '&pdir_fid=' + enc(pdirFid || '0') +
+      '&fetch_file_list=1&passcode=&_page=' + page + '&_size=' + PAGE_SIZE +
+      '&_fetch_total=1&_fetch_task=1&_fetch_share=1&_sort=' +
+      '&stoken=' + enc(stoken);
+    var h = { 'User-Agent': UA, 'Origin': 'https://fast.uc.cn', 'Referer': 'https://fast.uc.cn/', 'Accept': 'application/json, text/plain, */*' };
+    if (cookie) h['Cookie'] = cookie;
+    var res = await rq({ url: url, headers: h, as: 'text', timeoutSec: 20 });
+    var json = parseJson(res.body);
+    if (!json) throw apiError(null, res.status);
+    if (num(json.status) !== 200 && num(json.code) !== 0) throw apiError(json, res.status);
+    var data = json.data || {};
+    var arr = data.list || (data.detail_info && data.detail_info.list) || [];
+    var out = [];
+    for (var i = 0; i < arr.length; i++) {
+      var it = arr[i] || {};
+      out.push({
+        fid: String(it.fid || ''),
+        name: String(it.file_name || it.fname || ''),
+        size: Number(it.size || 0),
+        isDir: it.dir === true || it.dir === 1 || String(it.dir) === '1',
+        fidToken: String(it.share_fid_token || '')
+      });
+    }
+    return out;
+  }
+
+  function newBudget() {
+    return { left: MAX_TOTAL_PAGES, exhausted: false };
+  }
+
+  function budgetNotice(b) {
+    return '翻页请求已用满全局预算 ' + MAX_TOTAL_PAGES + ' 页，下面是预算内找到的最好结果；' +
+      '目录层级较深时请带 ?pdir=<目录 fid> 重试';
+  }
+
+  async function listAll(sid, stoken, cookie, pdirFid, budget) {
+    var out = [];
+    var seen = {};
+    var b = budget || newBudget();
+    for (var page = 1; page <= MAX_PAGES; page++) {
+      if (b.left <= 0) { b.exhausted = true; break; }
+      b.left--;
+      var batch = await listPage(sid, stoken, cookie, pdirFid, page);
+      var fresh = 0;
+      for (var i = 0; i < batch.length; i++) {
+        var f = batch[i];
+        if (!f.fid || seen[f.fid]) continue;
+        seen[f.fid] = 1;
+        fresh++;
+        out.push(f);
+      }
+      if (batch.length < PAGE_SIZE || fresh === 0) break;
+    }
+    return out;
+  }
+
+  function pickFile(list, fid) {
+    for (var i = 0; i < list.length; i++) if (list[i].fid === fid) return list[i];
+    return null;
+  }
+
+  /**
+   * 定位 fid：先按提示目录，再根目录，再逐层目录广度搜索（share_fid_token 只在所属层下发）。
+   * 返回 { file, notice }：file 为 null 或 notice 非空时，表示撞到全局请求预算（MAX_TOTAL_PAGES），
+   * 结果只能算「预算内找到的最好结果」。
+   */
+  async function findFile(sid, stoken, cookie, fid, pdirHint) {
+    var budget = newBudget();
+    if (pdirHint && pdirHint !== '0') {
+      var hitHint = pickFile(await listAll(sid, stoken, cookie, pdirHint, budget), fid);
+      if (hitHint) return { file: hitHint, notice: budget.exhausted ? budgetNotice(budget) : '' };
+    }
+    var root = await listAll(sid, stoken, cookie, '0', budget);
+    var hit = pickFile(root, fid);
+    if (hit) return { file: hit, notice: budget.exhausted ? budgetNotice(budget) : '' };
+
+    var queue = [];
+    var visited = {};
+    var scanned = 0;
+    for (var i = 0; i < root.length; i++) if (root[i].isDir) queue.push(root[i].fid);
+    while (queue.length && scanned < MAX_SCAN_DIRS) {
+      if (budget.left <= 0) { budget.exhausted = true; break; }
+      var dirFid = queue.shift();
+      if (!dirFid || visited[dirFid]) continue;
+      visited[dirFid] = 1;
+      scanned++;
+      var files;
+      try {
+        files = await listAll(sid, stoken, cookie, dirFid, budget);
+      } catch (e) {
+        continue;   // 单个子目录无权限/已删，不影响其它分支
+      }
+      var found = pickFile(files, fid);
+      if (found) return { file: found, notice: budget.exhausted ? budgetNotice(budget) : '' };
+      for (var j = 0; j < files.length; j++) {
+        if (files[j].isDir && !visited[files[j].fid]) queue.push(files[j].fid);
+      }
+    }
+    return { file: null, notice: budget.exhausted ? budgetNotice(budget) : '' };
+  }
+
+  /** 原版 getVideoPreview：分享态视频取原画直链；失败返回 null（回退普通取链） */
+  async function videoPreview(sid, stoken, cookie, fid, fidToken) {
+    var url = URL_VIDEO_PREVIEW +
+      '&pwd_id=' + enc(sid) + '&stoken=' + enc(stoken) +
+      '&fid=' + enc(fid) + '&fid_token=' + enc(fidToken);
+    try {
+      var res = await rq({
+        url: url,
+        headers: { 'Cookie': cookie, 'User-Agent': UA, 'Origin': WEB_ORIGIN, 'Referer': DOWNLOAD_REFERER, 'Content-Type': 'application/json' },
+        as: 'text',
+        timeoutSec: 20
+      });
+      var json = parseJson(res.body);
+      if (!json) return null;
+      if (num(json.status) !== 200 && num(json.code) !== 0) return null;
+      var info = json.data && json.data.play_info;
+      if (!info || !info.url) return null;
+      return {
+        url: String(info.url),
+        size: Number(info.size || 0),
+        filename: '',
+        headers: loginHeaders(cookie)
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  /** 原版 buildDownloadHeaders 的 UC 登录分支 */
+  function loginHeaders(cookie) {
+    var h = { 'User-Agent': UA, 'Referer': DOWNLOAD_REFERER, 'Origin': WEB_ORIGIN };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  /** 原版 getShareDownloadLink（登录）/ getGuestShareDownloadLink（游客） */
+  async function shareDownload(sid, stoken, cookie, file, loggedIn) {
+    var body = JSON.stringify({
+      fids: [file.fid],
+      pwd_id: sid,
+      stoken: stoken,
+      fids_token: [file.fidToken || '']
+    });
+
+    var guest = !loggedIn;
+    var pugs = '';
+    var attempt = 0;
+    var res, json, item;
+
+    while (attempt < 2) {
+      var h;
+      if (guest) {
+        h = { 'User-Agent': GUEST_UA, 'Sec-Ch-Ua': GUEST_SEC_CH_UA, 'Content-Type': 'application/json' };
+        if (pugs) h['Cookie'] = pugs;   // 与原版一致：首次不带，拿到后再带上重试一次
+      } else {
+        h = { 'User-Agent': UA, 'Content-Type': 'application/json' };
+        if (cookie) h['Cookie'] = cookie;
+      }
+      res = await rq({ url: URL_DOWNLOAD, method: 'POST', headers: h, body: body, as: 'text', timeoutSec: 25 });
+      var fresh = pugsOf(res.headers);
+      // 游客态：本次响应下发的 __pugs 与本次直链同响应绑定，必须原样带给 CDN
+      if (fresh) pugs = fresh;
+      json = parseJson(res.body);
+
+      if (!json) throw apiError(null, res.status);
+      var okStatus = num(json.status) === 200 || num(json.code) === 0;
+      item = json.data && json.data[0];
+      if (okStatus && item && item.download_url) break;
+
+      // 首次没带 __pugs 就失败时，带上刚拿到的 __pugs 重试一次（对齐原版缓存复用的行为）
+      var retriable = guest && pugs && attempt === 0 && !h.Cookie && num(json.code) !== 31001 && num(json.code) !== 23018;
+      if (!retriable) {
+        if (!okStatus) throw apiError(json, res.status);
+        throw { code: 'NOT_FOUND', message: '未返回下载链接（分享失效、风控，或该文件需要转存）' };
+      }
+      attempt++;
+    }
+
+    if (!item || !item.download_url) {
+      throw { code: 'NOT_FOUND', message: '未返回下载链接（分享失效、风控，或该文件需要转存）' };
+    }
+
+    var headers;
+    var notice = '';
+    if (guest) {
+      headers = { 'User-Agent': GUEST_UA, 'Sec-Ch-Ua': GUEST_SEC_CH_UA, 'Referer': DOWNLOAD_REFERER, 'Origin': WEB_ORIGIN };
+      if (pugs) headers['Cookie'] = pugs;
+      else notice = '游客取链未拿到 __pugs 令牌，UC CDN 可能直接 403；登录 UC 网盘后重试可解决';
+    } else {
+      headers = loginHeaders(cookie);
+    }
+
+    return {
+      url: String(item.download_url),
+      filename: String(item.file_name || item.filename || ''),
+      size: Number(item.size || 0),
+      headers: headers,
+      notice: notice
+    };
+  }
+})();
+</script>
+</body>
+</html>

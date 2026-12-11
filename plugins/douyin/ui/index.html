@@ -1,0 +1,610 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>抖音</title></head>
+<body>
+<script>
+/**
+ * 抖音媒体插件（Mustard 插件规范 spec 1.0）—— 逐行对照 YunX 原版 DouyinParser.kt
+ *
+ * 原版（Mustard/app/src/main/kotlin/com/mustard/app/data/network/video/DouyinParser.kt）路线：
+ *   ① 隐藏 WebView 打开 www.douyin.com/{video|note}/{id}，钩住页面自己的
+ *      aweme/v1/web/aweme/detail 响应 + 读 #RENDER_DATA（app.videoDetail）取数；
+ *   ② 回退：HTTP 取 iesdouyin 分享页，抠 window._ROUTER_DATA → videoInfoRes.item_list[0]。
+ * 宿主插件桥没有 webviewEval（PluginRuntime 只暴露 request/device/session/setting/log/finish），
+ * 所以这里做的是**原版 ② 那条 HTTP 路线**，字段与降级策略逐项对齐：
+ *   - 匿名 ttwid 注册 → 分享页带 Cookie 请求（拿不到作品数据就换一枚 ttwid 重试一次，原版 ensureTtwid/renewTtwid）；
+ *   - 视频：play_addr.uri 作 token → aweme/v1/play/?video_id=…&ratio=… 逐档探测
+ *     （1080p→720p→540p→360p），用响应体积取最大一路，即**无水印直链**；
+ *     探测全失败回退 play_addr 直链并把 playwm 换成 play（原版 resolveVideo 的关键一步）；
+ *   - 图文：images[].url_list[0] 逐张原图（quality=原图），带动图资源时 quality=动图；
+ *   - 失败按原版语义分类：风控页/验证页 → BLOCKED，服务端没给作品数据 → NOT_FOUND（isSpider 时 BLOCKED）。
+ *
+ * 实测（2026-12-11，node 直连 + 与插件同口径的请求头）：
+ *   - ttwid 注册接口当前可用（union register success），Set-Cookie 里就有 ttwid；
+ *   - iesdouyin 分享页 200 且**带** window._ROUTER_DATA（原版注释里 2026-10 的 acrawler 挑战页已不再是常态）；
+ *   - play 端点 HEAD 直接给 Content-Length（1080p 44131451 / 720p 42001512 / 540p 30171373），
+ *     Range: bytes=0-1 也能拿到 206 + Content-Range，两条都可用于取体积。
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return JSON.parse(N.session() || '{}'); } catch (e) { return {}; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      device: function (a) { try { return JSON.parse(N.device(JSON.stringify(a || {}))); } catch (e) { return {}; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  /* ───────────────────────────── 小工具 ───────────────────────────── */
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    payload.notice = payload.notice || '';
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
+  }
+  function log(m) { try { mustard.log('[douyin] ' + m); } catch (e) { /* 忽略 */ } }
+
+  async function setting(key, def) {
+    try {
+      var v = await mustard.setting(key);
+      if (v && typeof v === 'object' && 'value' in v) v = v.value;
+      if (v === undefined || v === null || v === '') return def;
+      return String(v);
+    } catch (e) { return def; }
+  }
+  function truthy(v) { return v === true || String(v) === 'true' || String(v) === '1'; }
+
+  function pick(o) {
+    if (!o) return null;
+    if (typeof o === 'object') return o;
+    try { return JSON.parse(o); } catch (e) { return null; }
+  }
+
+  /* ── 原版 VideoHttp 的常量（UA / Referer 必须与原版一致） ── */
+  var UA_IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  var IESDOUYIN_REFERER = 'https://www.iesdouyin.com/';
+  var TTWID_REGISTER_URL = 'https://ttwid.bytedance.com/ttwid/union/register/';
+  var PLAY_RATIOS = ['1080p', '720p', '540p', '360p'];
+
+  /* ───────────────── 全局超时预算（对齐 plugin.json 的 timeoutSec） ─────────────────
+     本插件的请求是串起来的：ttwid 注册 15s(+重定向 12s) + 分享页 20s ×2 轮 +
+     4 档清晰度探测（HEAD 12s + Range 12s）= 最坏 160s 量级；而宿主按 manifest 的 timeoutSec=40s
+     判超时，到点只会丢一句「解析超时」，分不清网络慢还是被风控。
+     这里自己先扣一层预算：留 8 秒做收尾与回传，任何单个请求都不许跨过 deadline。 */
+  var BUDGET_SEC = 40; /* ★ 必须与 plugin.json 的 timeoutSec 一致 */
+  var DEADLINE = Date.now() + (BUDGET_SEC - 8) * 1000;
+
+  function budgetLeftMs() { return DEADLINE - Date.now(); }
+  function timeoutError() {
+    var e = new Error('解析超时（网络慢或被风控）');
+    e.code = 'UNSUPPORTED';
+    e.timeout = true;
+    return e;
+  }
+  function isTimeout(e) { return !!(e && e.timeout); }
+
+  /** 所有请求都走这里：到点即抛超时；单个请求的 timeoutSec 取 min(原值, 剩余秒)，下限 4 秒 */
+  async function request(opts) {
+    var leftMs = budgetLeftMs();
+    if (leftMs <= 0) throw timeoutError();
+    var a = {}, k;
+    for (k in opts) { if (Object.prototype.hasOwnProperty.call(opts, k)) a[k] = opts[k]; }
+    a.timeoutSec = Math.max(4, Math.min(Number(opts && opts.timeoutSec) || 20, Math.floor(leftMs / 1000)));
+    return mustard.request(a);
+  }
+
+  /* ── 原版 VideoHttp.extractInlineJson：`window.XXX = {…}<\/script>` ──
+     JSON 里字符串可能含 `}`，所以按引号状态做括号匹配，不能靠正则贪婪到脚本结束标签。 */
+  function takeJson(text, marker) {
+    if (!text) return null;
+    var at = text.indexOf(marker);
+    if (at < 0) return null;
+    var start = text.indexOf('{', at);
+    if (start < 0) return null;
+    var depth = 0, inStr = false, esc = false;
+    for (var i = start; i < text.length; i++) {
+      var c = text.charAt(i);
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth === 0) return text.slice(start, i + 1); }
+    }
+    return null;
+  }
+
+  /* ── 原版的 optObjectAny / optArrayAny：不同端点上 casing 不一致，按候选键取 ── */
+  function anyKey(obj) {
+    if (!obj) return null;
+    for (var i = 1; i < arguments.length; i++) {
+      var k = arguments[i];
+      if (obj[k] !== undefined && obj[k] !== null) return obj[k];
+    }
+    return null;
+  }
+  function str(v) { return v === undefined || v === null ? '' : String(v); }
+  function firstUrl(node, listKey) {
+    if (!node) return '';
+    var list = anyKey(node, listKey || 'url_list', 'urlList');
+    if (list && list.length) {
+      for (var i = 0; i < list.length; i++) {
+        var u = list[i];
+        if (typeof u === 'string' && u) return u;
+        if (u && typeof u === 'object') {
+          var inner = u.url || u.src || '';
+          if (inner) return inner;
+        }
+      }
+    }
+    return '';
+  }
+
+  /* ───────────────────────── ttwid（原版 ensureTtwid / renewTtwid） ───────────────────────── */
+  /* 原版进程内缓存；插件每次 run 都是新页面，所以缓存进 localStorage（宿主开了 domStorage）。 */
+  var TTWID_KEY = 'mustard.douyin.ttwid';
+
+  function cachedTtwid() {
+    try { return localStorage.getItem(TTWID_KEY) || ''; } catch (e) { return window.__dyTtwid || ''; }
+  }
+  function saveTtwid(v) {
+    try { localStorage.setItem(TTWID_KEY, v); } catch (e) { window.__dyTtwid = v; }
+  }
+  function clearTtwid() {
+    try { localStorage.removeItem(TTWID_KEY); } catch (e) { window.__dyTtwid = ''; }
+  }
+
+  function ttwidFromHeaders(headers) {
+    if (!headers) return '';
+    var s = '';
+    for (var k in headers) {
+      if (!Object.prototype.hasOwnProperty.call(headers, k)) continue;
+      if (/set-cookie/i.test(k)) s += String(headers[k]) + '\n';
+    }
+    var m = /ttwid=([^;,\s]+)/.exec(s);
+    return m ? m[1] : '';
+  }
+
+  /** 原版 registerTtwid：POST JSON → 从多条 Set-Cookie 里取 ttwid（桥已把同名头拍平成一个字符串） */
+  async function registerTtwid() {
+    var r = await request({
+      url: TTWID_REGISTER_URL,
+      method: 'POST',
+      headers: {
+        'User-Agent': UA_IPHONE,
+        'Referer': IESDOUYIN_REFERER,
+        'Content-Type': 'application/json'
+      },
+      body: '{"region":"cn","aid":1768,"needFid":false,"service":"www.iesdouyin.com","union":true,"fid":""}',
+      as: 'text',
+      timeoutSec: 15
+    });
+    if (!r || r.status < 200 || r.status > 299) {
+      throw new Error('ttwid 注册失败（HTTP ' + ((r && r.status) || 0) + '）');
+    }
+    var id = ttwidFromHeaders(r.headers);
+    if (!id) {
+      /* 原版还会跟着 redirect_url 再收一次 Set-Cookie（尽力而为，失败不影响本次解析） */
+      var body = pick(r.body) || {};
+      var redirectUrl = str(body.redirect_url);
+      if (redirectUrl) {
+        try {
+          var r2 = await request({
+            url: redirectUrl, as: 'text', timeoutSec: 12,
+            headers: { 'User-Agent': UA_IPHONE, 'Referer': IESDOUYIN_REFERER }
+          });
+          id = ttwidFromHeaders(r2 && r2.headers);
+        } catch (e) {
+          if (isTimeout(e)) throw e; /* 预算到点必须能终止，不能被「尽力而为」吞掉 */
+        }
+      }
+    }
+    if (!id) throw new Error('ttwid 注册未返回可用 Cookie');
+    saveTtwid(id);
+    log('ttwid ' + (cachedTtwid() ? 'ok' : 'missing'));
+    return id;
+  }
+
+  async function ensureTtwid() {
+    var cached = cachedTtwid();
+    if (cached) return cached;
+    return registerTtwid();
+  }
+  async function renewTtwid() {
+    clearTtwid();
+    return registerTtwid();
+  }
+
+  /* ───────────────────────── 分享页（原版 fetchWorkData） ───────────────────────── */
+
+  /**
+   * 原版 buildMediaHeaders(shareUrl)：媒体直链只带 iOS UA + Referer（不带 Cookie，直链是 CDN 静态文件）。
+   * Referer 用**当前作品的分享页**（DouyinParser.kt:110/118 `buildMediaHeaders(shareUrl)`），
+   * 不是固定的 iesdouyin 首页。
+   */
+  function mediaHeaders(shareUrl) {
+    return { 'User-Agent': UA_IPHONE, 'Referer': shareUrl || IESDOUYIN_REFERER };
+  }
+
+  function pageHeaders(ttwid, cookie) {
+    var h = { 'User-Agent': UA_IPHONE, 'Referer': IESDOUYIN_REFERER };
+    /* 原版：抖音无需登录，cookie 正常为空；带上只是兼容万一上层塞了账号 Cookie 的情况 */
+    h['Cookie'] = cookie ? (ttwid + '; ' + cookie) : ttwid;
+    return h;
+  }
+
+  function isVerifyPage(html) {
+    if (!html) return false;
+    if (html.indexOf('window._ROUTER_DATA') >= 0) return false;
+    return /verify|captcha|验证码|安全验证|byted_acrawler/i.test(html);
+  }
+
+  /** 取作品对象：服务端没给作品数据时换一枚新 ttwid 再试一次（原版自愈逻辑） */
+  async function fetchItem(id, type, cookie, state) {
+    var url = 'https://www.iesdouyin.com/share/' + type + '/' + id + '/';
+    var lastError = '';
+    for (var attempt = 0; attempt < 2; attempt++) {
+      var ttwid;
+      try {
+        ttwid = attempt === 0 ? await ensureTtwid() : await renewTtwid();
+      } catch (e) {
+        if (isTimeout(e)) throw e;
+        throw { code: 'UNSUPPORTED', message: '抖音匿名 Cookie（ttwid）注册失败（网络超时，不是风控）：' + str(e && e.message) };
+      }
+      if (attempt === 1) state.renewed = true;
+
+      var r;
+      try {
+        r = await request({ url: url, headers: pageHeaders(ttwid, cookie), as: 'text', timeoutSec: 20 });
+      } catch (e) {
+        if (isTimeout(e)) throw e;
+        throw { code: 'UNSUPPORTED', message: '抖音分享页请求失败（网络超时，不是风控）：' + str(e && e.message) };
+      }
+      var status = (r && r.status) || 0;
+      if (status === 403 || status === 418 || status === 429) {
+        throw { code: 'BLOCKED', message: '抖音分享页被风控拦截（HTTP ' + status + '）' };
+      }
+      if (status === 404 || status === 410) {
+        throw { code: 'NOT_FOUND', message: '抖音作品不存在（HTTP ' + status + '）' };
+      }
+      var html = (r && r.body) || '';
+      var raw = takeJson(html, 'window._ROUTER_DATA');
+
+      if (!raw) {
+        /* 没有 _ROUTER_DATA：验证页 → 风控；其它 → 页面改版 */
+        if (isVerifyPage(html)) {
+          lastError = '抖音返回的是风控/验证页（HTTP ' + status + '，' + html.length + ' 字节）';
+          continue;
+        }
+        lastError = '抖音分享页里没有 window._ROUTER_DATA（作品可能已删除或页面改版；HTTP ' + status + '，' + html.length + ' 字节）';
+        continue;
+      }
+
+      var router;
+      try { router = JSON.parse(raw); }
+      catch (e) { throw { code: 'UNSUPPORTED', message: 'window._ROUTER_DATA 不是合法 JSON' }; }
+
+      var loaderData = router && router.loaderData;
+      if (!loaderData) throw { code: 'UNSUPPORTED', message: 'window._ROUTER_DATA 里没有 loaderData' };
+      var page = loaderData['video_(id)/page'] || loaderData['note_(id)/page'];
+      if (!page) {
+        throw { code: 'UNSUPPORTED', message: 'window._ROUTER_DATA 里既没有 video_(id)/page 也没有 note_(id)/page' };
+      }
+
+      var res = anyKey(page, 'videoInfoRes', 'video_info_res');
+      var list = res ? anyKey(res, 'item_list', 'itemList') : null;
+      if (list && list.length) return { item: list[0], page: page };
+
+      /* 原版：走到这里说明服务端没给作品数据（HTTP 200 但没 videoInfoRes） */
+      if (page.isSpider === true) {
+        throw { code: 'BLOCKED', message: '抖音把本次请求判成爬虫（isSpider=true，itemId=' + str(anyKey(page, 'itemId', 'item_id')) + '）' };
+      }
+      lastError = '抖音没有返回该作品的数据 [videoInfoRes=' + (res ? '有' : '缺失') +
+        ', item_list=' + (list ? (list.length + ' 条') : '缺失') +
+        ', itemId=' + str(anyKey(page, 'itemId', 'item_id')) + ', 请求 id=' + id + ']';
+    }
+    throw {
+      code: lastError.indexOf('验证页') >= 0 ? 'BLOCKED' : 'NOT_FOUND',
+      message: lastError + '（作品可能已删除、不可见，或被风控拦截）'
+    };
+  }
+
+  /* ───────────────────────── 视频直链（原版 resolveVideo / probePlay） ───────────────────────── */
+
+  function playToken(playAddr) {
+    if (!playAddr) return '';
+    var uri = str(anyKey(playAddr, 'uri'));
+    if (uri) return uri;
+    var list = anyKey(playAddr, 'url_list', 'urlList') || [];
+    for (var i = 0; i < list.length; i++) {
+      var m = /[?&]video_id=([^&\s]+)/.exec(str(list[i]));
+      if (m) return m[1];
+    }
+    return '';
+  }
+
+  function sizeOf(headers) {
+    if (!headers) return 0;
+    var cr = '', cl = '';
+    for (var k in headers) {
+      if (!Object.prototype.hasOwnProperty.call(headers, k)) continue;
+      if (/^content-range$/i.test(k)) cr = String(headers[k]);
+      if (/^content-length$/i.test(k)) cl = String(headers[k]);
+    }
+    if (cr) {
+      var m = /\/(\d+)\s*$/.exec(cr);
+      if (m) return parseInt(m[1], 10) || 0;
+    }
+    return parseInt(cl, 10) || 0;
+  }
+
+  /** 逐个清晰度探测 play 端点，取总文件体积最大的一路（体积大即更清晰） */
+  async function probePlay(videoId, shareUrl) {
+    var best = null;
+    for (var i = 0; i < PLAY_RATIOS.length; i++) {
+      var ratio = PLAY_RATIOS[i];
+      var url = 'https://aweme.snssdk.com/aweme/v1/play/?video_id=' + videoId + '&ratio=' + ratio;
+      var size = 0, ok = false;
+      /* 先 HEAD：play 端点会 302 到 CDN，宿主自动跟随，HEAD 拿到的就是最终文件的 Content-Length */
+      try {
+        var h = await request({ url: url, method: 'HEAD', headers: mediaHeaders(shareUrl), as: 'text', timeoutSec: 12 });
+        if (h && h.status >= 200 && h.status <= 299) { size = sizeOf(h.headers); ok = size > 0; }
+      } catch (e) { if (isTimeout(e)) throw e; /* 换 Range 再探 */ }
+      if (!ok) {
+        try {
+          var g = await request({
+            url: url, as: 'text', timeoutSec: 12,
+            headers: { 'User-Agent': UA_IPHONE, 'Referer': shareUrl || IESDOUYIN_REFERER, 'Range': 'bytes=0-1' }
+          });
+          if (g && (g.status === 206 || (g.status >= 200 && g.status <= 299))) { size = sizeOf(g.headers); ok = size > 0; }
+        } catch (e) { if (isTimeout(e)) throw e; ok = false; }
+      }
+      if (!ok) continue;
+      if (!best || size > best.size) best = { url: url, ratio: ratio, size: size };
+    }
+    return best;
+  }
+
+  async function resolveVideo(video, state, shareUrl) {
+    var playAddr = anyKey(video, 'play_addr', 'playAddr');
+    var token = playToken(playAddr);
+    if (token && state.probe) {
+      var best = await probePlay(token, shareUrl);
+      if (best) {
+        state.probed = best.ratio;
+        return { url: best.url, quality: '', size: best.size };
+      }
+    }
+    /* 回退：直接用 play_addr 直链，把 playwm 换成 play 去水印（原版的关键一步） */
+    var fallback = firstUrl(playAddr);
+    if (!fallback) return null;
+    state.watermarkFallback = true;
+    return { url: fallback.replace('playwm', 'play'), quality: '', size: -1 };
+  }
+
+  /* ───────────────────────── 图文 ───────────────────────── */
+
+  function motionUrl(item) {
+    var v = item && item.video;
+    if (!v) return '';
+    var direct = firstUrl(anyKey(v, 'playAddr', 'play_addr')) ||
+      firstUrl(anyKey(v, 'playApi')) ||
+      firstUrl(anyKey(v, 'play_addr_h264')) ||
+      firstUrl(anyKey(v, 'downloadAddr', 'download_addr'));
+    if (direct) return direct;
+    var list = anyKey(v, 'playAddr', 'play_addr');
+    if (list && list.length) {
+      var f = list[0];
+      if (f) return str(f.src || f.url);
+    }
+    return '';
+  }
+
+  function imageUrl(item) {
+    if (!item) return '';
+    var u = firstUrl(item);
+    if (!u) u = firstUrl(anyKey(item, 'display_image', 'displayImage'));
+    if (!u) u = firstUrl(anyKey(item, 'owner_watermark_image', 'ownerWatermarkImage'));
+    return u;
+  }
+
+  /* ───────────────────────── 文件名（原版 DownloadPathPolicy 清洗口径） ───────────────────────── */
+
+  function safeTitle(title, fallback) {
+    var t = str(title).replace(/[\\/:*?"<>|\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!t) return fallback;
+    return t.slice(0, 80);
+  }
+  function imageExtension(url) {
+    var u = str(url);
+    if (u.indexOf('.webp') >= 0) return '.webp';
+    if (u.indexOf('.png') >= 0) return '.png';
+    if (u.indexOf('.jpeg') >= 0 || u.indexOf('.jpg') >= 0) return '.jpg';
+    return '.jpg';
+  }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url').trim();
+  if (!target) { fail('UNSUPPORTED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  try {
+    var state = { probe: truthy(await setting('probeRatios', 'true')), renewed: false, probed: '', watermarkFallback: false };
+    var session = {};
+    try { session = mustard.session() || {}; } catch (e) { session = {}; }
+    var cookie = str(session.cookie);
+
+    /* ① 识别链接形态（原版 VideoLinkParser 的规则 + pathType） */
+    var id = '', type = '';
+    var mShare = /\/share\/(video|note|slides)\/(\d{10,})/.exec(target);
+    var mPath = /(?:douyin\.com|douyin\.com\/)\/(video|note)\/(\d{10,})/.exec(target) || /\/(video|note)\/(\d{10,})/.exec(target);
+    var mModal = /[?&]modal_id=(\d{10,})/.exec(target);
+    if (mShare) { id = mShare[2]; type = mShare[1]; }
+    else if (mPath) { id = mPath[2]; type = mPath[1]; }
+    else if (mModal) { id = mModal[1]; type = 'video'; }
+
+    var sharePage = null;
+    if (!id) {
+      /* 短链（v.douyin.com / jx.douyin.com）：宿主自动跟随 302，落地页本身可能已经带 _ROUTER_DATA */
+      if (!/\/\/(v|jx)\.douyin\.com\//i.test(target)) {
+        fail('UNSUPPORTED', '识别不出抖音作品号（支持 v.douyin.com 短链、/video/<id>、/note/<id>、share/*、?modal_id=<id>）');
+        return;
+      }
+      var r0 = await request({ url: target, headers: { 'User-Agent': UA_IPHONE, 'Referer': IESDOUYIN_REFERER }, as: 'text', timeoutSec: 20 });
+      var body0 = (r0 && r0.body) || '';
+      var mId = /"aweme_id"\s*:\s*"(\d{10,})"/.exec(body0) ||
+        /\/(?:video|note|slides)\/(\d{10,})/.exec(body0) ||
+        /[?&]modal_id=(\d{10,})/.exec(body0) ||
+        /\b(7\d{18})\b/.exec(body0);
+      if (mId) {
+        id = mId[1];
+        type = /\/note\//.test(body0) ? 'note' : 'video';
+        if (body0.indexOf('window._ROUTER_DATA') >= 0) sharePage = body0;
+      } else {
+        fail('NOT_FOUND', '抖音短链没有跳到作品页（可能已失效）');
+        return;
+      }
+    }
+
+    /* 原版 pathType：只有 note 走 note，其余（slides / 弹层 id）一律按 video 打开 */
+    var pageType = type === 'note' ? 'note' : 'video';
+    /* 原版 buildShareUrl(link)：媒体直链的 Referer 用它（DouyinParser.kt:110/118） */
+    var shareUrl = 'https://www.iesdouyin.com/share/' + pageType + '/' + id + '/';
+
+    /* ② 取作品数据（短链落地页已带数据就不再请求一次） */
+    var item, page;
+    if (sharePage) {
+      var raw0 = takeJson(sharePage, 'window._ROUTER_DATA');
+      var router0 = raw0 ? pick(raw0) : null;
+      var page0 = router0 && router0.loaderData
+        ? (router0.loaderData['video_(id)/page'] || router0.loaderData['note_(id)/page'])
+        : null;
+      var res0 = page0 ? anyKey(page0, 'videoInfoRes', 'video_info_res') : null;
+      var list0 = res0 ? anyKey(res0, 'item_list', 'itemList') : null;
+      if (list0 && list0.length) { item = list0[0]; page = page0; }
+    }
+    if (!item) {
+      var got = await fetchItem(id, pageType, cookie, state);
+      item = got.item;
+      page = got.page;
+    }
+
+    /* ③ 组装（原版：图文与视频互斥，images 优先） */
+    var title = str(anyKey(item, 'desc'));
+    var images = anyKey(item, 'images') || [];
+    var videoObj = anyKey(item, 'video');
+    var base = safeTitle(title, 'douyin_' + id);
+    var media = [];
+    var notices = [];
+    var cover = '';
+
+    if (images && images.length) {
+      for (var i = 0; i < images.length; i++) {
+        var img = images[i];
+        var u = imageUrl(img);
+        if (!u) continue;
+        if (!cover) cover = u;
+        var motion = motionUrl(img);
+        media.push({
+          url: u,
+          kind: 'image',
+          quality: motion ? '动图' : '原图',
+          name: base + '_' + (i + 1) + (motion ? '.jpg' : imageExtension(u)),
+          headers: mediaHeaders(shareUrl),
+          motionUrl: motion
+        });
+      }
+      if (!media.length) { fail('NOT_FOUND', '抖音图文里没有可下载的图片'); return; }
+    } else if (videoObj) {
+      var resolved = await resolveVideo(videoObj, state, shareUrl);
+      if (!resolved) { fail('NOT_FOUND', '抖音作品里没有可用的视频地址'); return; }
+      cover = firstUrl(anyKey(videoObj, 'cover')) || firstUrl(anyKey(videoObj, 'origin_cover', 'originCover'));
+      media.push({
+        url: resolved.url,
+        kind: 'video',
+        quality: resolved.quality,
+        name: base + '.mp4',
+        size: resolved.size > 0 ? resolved.size : -1,
+        isHls: false,
+        headers: mediaHeaders(shareUrl)
+      });
+      if (resolved.size > 0) notices.push('已探测体积取最大码率（' + state.probed + '，' + Math.round(resolved.size / 1048576) + ' MB）');
+      if (state.watermarkFallback) notices.push('play 端点探测不可用，已回退 playwm→play（清晰度由服务端决定）');
+    } else {
+      fail('UNSUPPORTED', '抖音作品里既没有 images 也没有 video（可能是直播/合辑等不支持的形态）');
+      return;
+    }
+
+    /* ④ 元数据（原版 VideoParseResult 的同口径字段） */
+    var author = anyKey(item, 'author') || null;
+    var authorName = str(anyKey(author, 'nickname')) || str(anyKey(anyKey(item, 'authorInfo'), 'nickname', 'nickName'));
+    var uid = str(anyKey(author, 'uid')) || str(anyKey(anyKey(item, 'authorInfo'), 'uid'));
+    var ts = parseInt(anyKey(item, 'create_time', 'createTime'), 10) || 0;
+    if (ts > 10000000000) ts = Math.floor(ts / 1000);
+    /* 原版对封面**不做兜底**：作品没给 cover 就留空（作者头像是独立的 avatar 字段，
+       不是作品封面，见 DouyinParser.kt:163-164）。 */
+
+    if (state.renewed) notices.push('缓存的匿名 ttwid 无数据，已重新注册一枚后重试');
+    if (images && images.length) notices.push('抖音图文，共 ' + media.length + ' 张原图');
+
+    var meta = {
+      platform: 'douyin',
+      title: title,
+      author: authorName,
+      authorId: uid,
+      cover: cover,
+      desc: title,
+      timestamp: ts,
+      quality: media[0].quality || ''
+    };
+
+    log('ok items=' + media.length + ' type=' + (images && images.length ? 'note' : 'video'));
+    finish({
+      ok: true,
+      title: title || ('douyin_' + id),
+      cover: cover,
+      meta: meta,
+      media: media,
+      folder: title,
+      notice: notices.join('；')
+    });
+  } catch (e) {
+    if (e && e.code) fail(e.code, e.message);
+    else fail('UNSUPPORTED', '抖音解析失败：' + str((e && e.message) || e));
+  }
+})();
+</script>
+</body>
+</html>

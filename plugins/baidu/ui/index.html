@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>百度网盘插件</title>
+</head>
+<body>
+<script>
+/**
+ * 宿主 facade 垫片（同 uc 插件）：宿主只挂 `window.mustardNative.*`（JSON 字符串进出），
+ * 这里补 `mustard.request({...})` / `mustard.finish({...})` 的对象接口；宿主已注入时整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 百度网盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>[&pwd=<提取码>][&pdir=<目录 path，缺省 "/">]
+ *     → { ok:true, drive:'baidu', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<fs_id>[&pwd=]
+ *     → { ok:true, url, headers, filename?, size? }
+ *   失败 → { ok:false, error:{ code:'NEED_LOGIN'|'NOT_FOUND'|'BAD_ARGS'|'BLOCKED'|'UNSUPPORTED', message } }
+ *
+ * 逐条对齐 YunX 原版（data/network/BaiduApi.kt + BaiduConstants.kt + data/repository/BaiduResolveRepository.kt）：
+ *   1) 提取码：POST https://pan.baidu.com/share/verify?surl=<短码>
+ *      body pwd=&vcode_str=&vcode=  → randsk（即 sekey；响应同时 Set-Cookie BDCLND）
+ *      · 公共分享（无提取码）原版跳过 verify，sekey 为空直接列
+ *   2) 列目录：GET https://pan.baidu.com/rest/2.0/xpan/share?method=list
+ *      &shorturl&page&num=100&root=<1 顶层 / 0 子目录>&dir=<urlencode(path)>[&sekey=]
+ *      · root=1 时百度忽略 dir；子目录 root=0 且必须带 BDCLND cookie（= sekey），否则 errno=2
+ *      · 文件 fid=fs_id，目录 fid=path（原版 ShareFile 就是这么定的）
+ *   3) 取直链（原版 BaiduResolveRepository.getShareDownloadLink）：
+ *      a. 先列一次分享根目录拿 share_id / uk（share/transfer 必填，列表响应里已实测存在）
+ *      b. bdstoken = GET /api/gettemplatevariable?fields=["bdstoken"]（缺 → 重新登录）
+ *      c. 临时目录 /Mustard临时转存：存在则复用，不存在则 /api/create?a=commit 创建，失败回退 "/"
+ *         （原版叫 /YunX临时转存；插件改名避免与原版同名互删）
+ *      d. POST https://pan.baidu.com/share/transfer?shareid&from&channel=chunlei&sekey&ondup=newcopy&web=1&app_id&bdstoken&clienttype=0
+ *         body fsidlist=["<fs_id>"]&path=<转存目录>  → extra.list[0].to_fs_id / .to（转存后的完整路径）
+ *      e. POST https://d.pcs.baidu.com/rest/2.0/pcs/file?method=locatedownload&...
+ *         body "0" → urls[]（自带 sign/expires，无需自己算 sign/timestamp）
+ *         先取 encrypt=0 的明文链（不限协议，同组内 https 优先），全为加密通道时才退回 https 候选；
+ *         rank1 的 d2-ant 是 encrypt=1 加密通道（需 AES-CTR 且部分网络 TLS 失败），只当兜底
+ *      f. 取链成功后立即删除临时转存（appall 直链不依赖文件存活，原版就这么做，失败不阻断）
+ *   4) 直链请求头按原版 buildDownloadHeaders 的 BAIDU 分支：Cookie + netdisk 客户端 UA
+ *
+ * ★ 与任务描述的一处差异：原版不自己算 sign/timestamp——locatedownload 返回的 urls 已带签名；
+ *   自己算签名的那套（sign+timestamp+rand+devuid）是旧的 dlink 方案，原版未采用。
+ */
+(async function () {
+  'use strict';
+
+  var UA_WEB = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  var UA_NETDISK = 'netdisk;12.24.6;piano;android-android;16;JSbridge4.4.0;jointBridge;1.1.0';
+  var APP_ID = '250528';
+  var PAN = 'https://pan.baidu.com';
+  // 临时转存目录：原版 BaiduConstants.TEMP_DIR_NAME 叫 "YunX临时转存"，插件里改名 Mustard临时转存
+  // （与 pan115 插件一致），避免同一账号下两个 App 的临时目录同名、清理时互删对方的转存文件
+  var TEMP_DIR = '/Mustard临时转存';
+  var PAGE_SIZE = 100;     // 接口上限，原版 LIST_PAGE_SIZE
+  var MAX_PAGES = 20;      // 原版 LIST_MAX_PAGES=100；分享列表不需要那么多，封 20 页防死循环
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var share = q.get('url') || '';
+  var fidArg = q.get('fid') || '';
+  var pdirArg = q.get('pdir') || q.get('dir') || '';
+
+  if (!share) return fail('BAD_ARGS', '缺少 url（百度网盘分享链接）');
+  var surl = surlOf(share);
+  if (!surl) return fail('BAD_ARGS', '不是百度网盘分享链接，取不到 /s/1<短码>：' + share);
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid（文件的 fs_id）');
+
+  try {
+    var session = await getSession();
+    var cookie = cookieOf(session);
+    var passcode = passcodeOf(share, q);
+    var loggedIn = hasLoginCookie(cookie);
+
+    // ---------- list ----------
+    if (action === 'list') {
+      var sekey = passcode ? await verify(surl, passcode, cookie) : '';
+      var dir = pdirArg || '/';
+      var all = await listAll(surl, sekey, cookie, dir);
+      done({
+        ok: true,
+        drive: 'baidu',
+        shareId: surl,
+        title: all.title || '',
+        files: all.files
+      });
+      return;
+    }
+
+    // ---------- direct：百度不给匿名直链，必须登录 ----------
+    if (!loggedIn) return fail('NEED_LOGIN', '百度网盘未登录（Cookie 缺 BDUSS）：分享直链需要登录后转存再取，请先在宿主里登录百度账号');
+    if (String(fidArg).charAt(0) === '/') return fail('BAD_ARGS', '这是文件夹路径，不是文件 fs_id：' + fidArg);
+
+    var sekey2 = passcode ? await verify(surl, passcode, cookie) : '';
+    // 先列一次根目录：share/transfer 需要 share_id 与 uk
+    var info = await listAll(surl, sekey2, cookie, '/');
+    if (!info.shareId || !info.uk) throw { code: 'NOT_FOUND', message: '分享信息不完整（share_id / uk 缺失），无法转存' };
+
+    var bdstoken = await getBdstoken(cookie);
+    var dirPath = await ensureTempDir(cookie, bdstoken);
+    var moved = await transfer(info.shareId, info.uk, sekey2, fidArg, dirPath, cookie, bdstoken);
+    var dlink = await locateDownload(moved.path, cookie);
+    await cleanup(moved.path, cookie, bdstoken);
+
+    done({
+      ok: true,
+      drive: 'baidu',
+      url: dlink,
+      filename: '',
+      headers: { 'Cookie': cookie, 'User-Agent': UA_NETDISK }
+    });
+    return;
+  } catch (e) {
+    if (finished) return;
+    fail((e && e.code) || 'NOT_FOUND', (e && e.message) || '百度网盘解析失败');
+  }
+
+  // ------------------------------------------------------------------ 链接与提取码
+
+  /** 原版 ShareLinkParser：pan.baidu.com/s/1<短码>，分享码去掉开头那个 1 */
+  function surlOf(link) {
+    var m = String(link).match(/pan\.baidu\.com\/s\/(1[0-9A-Za-z_-]+)/i);
+    if (m) return m[1].replace(/^1/, '');
+    m = String(link).match(/[?&]surl=([0-9A-Za-z_-]+)/i);   // share/init?surl= 形态（原版没有，兼容多一种入口）
+    return m ? m[1] : '';
+  }
+
+  /** 提取码：?pwd=/?passcode= → 链接自带 pwd → 文案「提取码：xxxx」 */
+  function passcodeOf(link, params) {
+    var v = params.get('pwd') || params.get('passcode') || '';
+    if (v) return String(v).replace(/[^0-9A-Za-z]/g, '');
+    try {
+      var u = new URL(link);
+      v = u.searchParams.get('pwd') || u.searchParams.get('passcode') || '';
+      if (v) return String(v).replace(/[^0-9A-Za-z]/g, '');
+    } catch (e) { /* ignore */ }
+    var m = String(link).match(/[?&#](?:pwd|passcode|password)=([0-9A-Za-z]{4,8})/);
+    if (m) return m[1];
+    m = String(link).match(/(?:提取码|访问码|密码)[：:]\s*([0-9A-Za-z]{4,8})/);
+    return m ? m[1] : '';
+  }
+
+  // ------------------------------------------------------------------ 会话
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  function cookieOf(session) {
+    if (!session) return '';
+    var raw = session.cookie || session.cookies || session.Cookie || '';
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object') {
+      return Object.keys(raw).map(function (k) { return k + '=' + raw[k]; }).join('; ');
+    }
+    var keys = Object.keys(session).filter(function (k) { return /^(BDUSS|BDUSS_BFESS|STOKEN|PANWEB|BAIDUID)$/.test(k); });
+    return keys.length ? keys.map(function (k) { return k + '=' + session[k]; }).join('; ') : '';
+  }
+
+  /** BaiduConstants.isValidCookie：缺 BDUSS 即未登录 */
+  function hasLoginCookie(cookie) {
+    return /(^|;\s*)BDUSS=/.test(cookie) || /(^|;\s*)BDUSS_BFESS=/.test(cookie);
+  }
+
+  function cookieHas(cookie, name) {
+    return new RegExp('(^|;\\s*)' + name + '=').test(cookie || '');
+  }
+
+  // ------------------------------------------------------------------ HTTP
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'BLOCKED', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'BLOCKED', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(text) {
+    if (text && typeof text === 'object') return text;
+    try { return JSON.parse(text || ''); } catch (e) { return null; }
+  }
+
+  function num(v) {
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+
+  function enc(v) {
+    return encodeURIComponent(String(v == null ? '' : v));
+  }
+
+  /**
+   * errno → 统一错误码。
+   * 码值与文案取自原版注释与实测：
+   *   -6 未登录/身份验证失败、-12 提取码错误（原版 checkErrno 注释）、-9 提取码错误/需要提取码（实测
+   *   share/verify 与无 sekey 的 xpan/share 都返回 -9）、140 链接出错（实测 xpan/share 陌生短码）、
+   *   105 链接失效（实测 share/verify 陌生短码）、403 分享已失效、31066 文件不存在。
+   */
+  function baiduError(json, status, fallback) {
+    var errno = json ? num(json.errno) : null;
+    var msg = (json && (json.err_msg || json.errmsg || json.show_msg)) || '';
+    if (msg === 'null') msg = '';
+    var text = msg || fallback || '百度接口返回失败';
+
+    if (errno === -6) return { code: 'NEED_LOGIN', message: '百度网盘登录态失效或未登录，请重新登录（errno=-6）' };
+    if (errno === -9 || errno === -12) return { code: 'BAD_ARGS', message: '提取码错误，或该分享需要提取码（errno=' + errno + '）' };
+    if (errno === 2) return { code: 'BAD_ARGS', message: '参数错误（errno=2）' + (msg ? '：' + msg : '') };
+    if (errno === 140 || errno === 105 || errno === 403 || errno === 31066) {
+      return { code: 'NOT_FOUND', message: (errno === 31066 ? '文件不存在或已删除' : '分享链接失效或分享不存在') + '（errno=' + errno + '）' };
+    }
+    if (/登录|未授权|身份验证/.test(msg)) return { code: 'NEED_LOGIN', message: text + '（errno=' + errno + '）' };
+    if (status === 429) return { code: 'BLOCKED', message: '请求过于频繁（HTTP 429），请稍后重试' };
+    if (!json) return { code: 'BLOCKED', message: '百度返回了非 JSON 响应（HTTP ' + status + '），通常是登录页/风控页' };
+    return { code: 'NOT_FOUND', message: text + '（errno=' + errno + '）' };
+  }
+
+  // ------------------------------------------------------------------ 分享：验证与列目录
+
+  /** 原版 verifyShare：返回 randsk（原样作为 sekey 用，已 urlencode 过） */
+  async function verify(surl2, pwd, cookie) {
+    var h = { 'User-Agent': UA_WEB, 'Referer': PAN + '/s/' + surl2, 'Content-Type': 'application/x-www-form-urlencoded' };
+    if (cookie) h['Cookie'] = cookie;
+    var res = await rq({
+      url: PAN + '/share/verify?surl=' + enc(surl2),
+      method: 'POST',
+      headers: h,
+      body: 'pwd=' + enc(pwd) + '&vcode_str=&vcode=',
+      as: 'text',
+      timeoutSec: 20
+    });
+    var json = parseJson(res.body);
+    if (!json) throw baiduError(null, res.status, '验证提取码失败');
+    if (num(json.errno) !== 0) throw baiduError(json, res.status, '验证提取码失败');
+    var randsk = String(json.randsk || '');
+    if (!randsk) throw { code: 'BAD_ARGS', message: '验证提取码没有返回 randsk，请检查提取码' };
+    return randsk;
+  }
+
+  /** 原版 listShare：root=1 顶层 / root=0 子目录 + BDCLND */
+  async function listPage(surl2, sekey, cookie, dir, page) {
+    var isRoot = !dir || dir === '/';
+    var root = isRoot ? '1' : '0';
+    var sekeyPart = sekey ? '&sekey=' + sekey : '';
+    var url = PAN + '/rest/2.0/xpan/share?method=list&shorturl=' + enc(surl2) +
+      '&page=' + page + '&num=' + PAGE_SIZE + '&root=' + root +
+      '&dir=' + enc(dir || '/') + sekeyPart;
+
+    var ck = cookie || '';
+    if (sekey && !cookieHas(ck, 'BDCLND')) ck = ck ? ck + '; BDCLND=' + sekey : 'BDCLND=' + sekey;
+
+    var h = { 'User-Agent': UA_WEB, 'Referer': PAN + '/s/' + surl2 };
+    if (ck) h['Cookie'] = ck;
+
+    var res = await rq({ url: url, headers: h, as: 'text', timeoutSec: 25 });
+    var json = parseJson(res.body);
+    if (!json) throw baiduError(null, res.status, '获取分享文件列表失败');
+
+    var errno = num(json.errno);
+    if (errno !== 0) {
+      // 原版语义：没有 sekey 却失败 → 多半是加密分享（errno=-6 时才单说登录）
+      if (!sekey) throw baiduError(json, res.status, errno === -6 ? '该分享需要提取码，或需要登录百度网盘' : '该分享需要提取码');
+      throw baiduError(json, res.status, '获取分享文件列表失败');
+    }
+
+    var arr = json.list || [];
+    var files = [];
+    for (var i = 0; i < arr.length; i++) {
+      var it = arr[i] || {};
+      var isdir = String(it.isdir) === '1';
+      var path = String(it.path || '');
+      files.push({
+        fid: isdir ? path : String(it.fs_id || ''),
+        name: String(it.server_filename || ''),
+        size: Number(it.size || 0),
+        isDir: isdir
+      });
+    }
+    return {
+      title: String(json.title || ''),
+      shareId: String(json.share_id || ''),
+      uk: String(json.uk || ''),
+      files: files,
+      rawCount: arr.length
+    };
+  }
+
+  async function listAll(surl2, sekey, cookie, dir) {
+    var files = [];
+    var seen = {};
+    var title = '';
+    var shareId = '';
+    var uk = '';
+    for (var page = 1; page <= MAX_PAGES; page++) {
+      var r = await listPage(surl2, sekey, cookie, dir, page);
+      if (r.title) title = r.title;
+      if (r.shareId) shareId = r.shareId;
+      if (r.uk) uk = r.uk;
+      var fresh = 0;
+      for (var i = 0; i < r.files.length; i++) {
+        var f = r.files[i];
+        var key = f.fid || (f.name + '|' + f.size);
+        if (seen[key]) continue;
+        seen[key] = 1;
+        fresh++;
+        files.push(f);
+      }
+      if (r.rawCount < PAGE_SIZE || fresh === 0) break;
+    }
+    return { files: files, title: title, shareId: shareId, uk: uk };
+  }
+
+  // ------------------------------------------------------------------ 个人盘：转存与取链
+
+  async function getBdstoken(cookie) {
+    var res = await rq({
+      url: PAN + '/api/gettemplatevariable?clienttype=0&app_id=' + APP_ID + '&web=1&fields=' + enc('["bdstoken"]'),
+      headers: { 'User-Agent': UA_WEB, 'Cookie': cookie },
+      as: 'text',
+      timeoutSec: 20
+    });
+    var json = parseJson(res.body);
+    if (!json || num(json.errno) !== 0) throw { code: 'NEED_LOGIN', message: '获取 bdstoken 失败，请重新登录百度网盘' };
+    var token = json.result && json.result.bdstoken;
+    if (!token) throw { code: 'NEED_LOGIN', message: '获取 bdstoken 失败，请重新登录百度网盘' };
+    return String(token);
+  }
+
+  /** 根目录下是否已有临时转存目录（网页通道；失败当不存在） */
+  async function tempDirExists(cookie) {
+    var url = PAN + '/api/list?channel=chunlei&clienttype=0&app_id=' + APP_ID +
+      '&web=1&page=1&num=' + PAGE_SIZE + '&order=time&desc=1&dir=' + enc('/');
+    try {
+      var res = await rq({ url: url, headers: { 'User-Agent': UA_WEB, 'Referer': PAN + '/disk/main', 'Cookie': cookie }, as: 'text', timeoutSec: 20 });
+      var json = parseJson(res.body);
+      if (!json || num(json.errno) !== 0) return false;
+      var arr = json.list || [];
+      for (var i = 0; i < arr.length; i++) {
+        if (String(arr[i].path || '') === TEMP_DIR) return true;
+      }
+      return false;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 原版 createDir：/api/create?a=commit（filemanager?opera=mkdir 在纯 Cookie 下恒 errno=2） */
+  async function createDir(cookie, bdstoken) {
+    var body = 'path=' + enc(TEMP_DIR) + '&isdir=1&size&block_list=%5B%5D&method=post&dataType=json';
+    try {
+      var res = await rq({
+        url: PAN + '/api/create?a=commit&channel=chunlei&web=1&app_id=' + APP_ID + '&clienttype=0&bdstoken=' + enc(bdstoken),
+        method: 'POST',
+        headers: { 'Cookie': cookie, 'User-Agent': UA_NETDISK, 'Referer': PAN.replace('pan.', 'yun.') + '/disk/main', 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+        body: body,
+        as: 'text',
+        timeoutSec: 20
+      });
+      var json = parseJson(res.body);
+      return !!json && num(json.errno) === 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /** 原版 ensureTempDir：存在则复用，不存在则建，建不出来回退根目录 */
+  async function ensureTempDir(cookie, bdstoken) {
+    if (await tempDirExists(cookie)) return TEMP_DIR;
+    if (await createDir(cookie, bdstoken)) return TEMP_DIR;
+    return '/';
+  }
+
+  /** 原版 transfer：转存分享文件到指定目录，返回转存后的 fs_id 与完整路径 */
+  async function transfer(shareId, uk, sekey, fsId, toDir, cookie, bdstoken) {
+    var url = PAN + '/share/transfer?shareid=' + enc(shareId) + '&from=' + enc(uk) +
+      '&channel=chunlei&sekey=' + enc(sekey || '') + '&ondup=newcopy&web=1&app_id=' + APP_ID +
+      '&bdstoken=' + enc(bdstoken) + '&clienttype=0';
+    var ck = cookie;
+    if (sekey && !cookieHas(ck, 'BDCLND')) ck = ck + '; BDCLND=' + sekey;
+    var body = 'fsidlist=' + enc('["' + fsId + '"]') + '&path=' + enc(toDir);
+
+    var res = await rq({
+      url: url,
+      method: 'POST',
+      headers: {
+        'Cookie': ck,
+        'User-Agent': UA_WEB,
+        'Origin': PAN,
+        'Referer': PAN + '/s/',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+      },
+      body: body,
+      as: 'text',
+      timeoutSec: 30
+    });
+    var json = parseJson(res.body);
+    if (!json) throw baiduError(null, res.status, '转存失败');
+    if (num(json.errno) !== 0) throw baiduError(json, res.status, '转存失败');
+
+    var first = json.extra && json.extra.list && json.extra.list[0];
+    var toFs = first && String(first.to_fs_id || '');
+    var toPath = (first && String(first.to || '')) || (toDir.replace(/\/$/, '') + '/' + fsId);
+    if (!toFs) throw { code: 'NOT_FOUND', message: '转存成功后未返回新文件 fs_id（分享文件可能已被删除）' };
+    if (!toPath || toPath === '/') throw { code: 'NOT_FOUND', message: '转存成功后未返回文件路径，无法取链' };
+    return { fsId: toFs, path: toPath };
+  }
+
+  /** 原版 locateDownload：urls[] 自带签名，选 encrypt=0 的 https 明文链 */
+  async function locateDownload(path, cookie) {
+    var url = 'https://d.pcs.baidu.com/rest/2.0/pcs/file?method=locatedownload' +
+      '&app_id=' + APP_ID +
+      '&clienttype=17&ver=4.0' +
+      '&ant=1&check_blue=1&es=1&esl=1&apn_id=1_-1' +
+      '&freeisp=0&queryfree=0&use=1&dtype=1&eck=1&ehps=1' +
+      '&err_ver=1.0&network_type=WIFI&channel=0' +
+      '&path=' + enc(path) +
+      '&time=' + Math.floor(Date.now() / 1000) +
+      '&rand=5ed606e9da222cde0474cdf70eda884b' +
+      '&devuid=0F1E9FC2E084472DA5A61C4CF4C759AF' +
+      '&cuid=0F1E9FC2E084472DA5A61C4CF4C759AF' +
+      '&deviceid=348642637967375013' +
+      '&psign=860a071f77c860e8cea06e4e54c518f3' +
+      '&version=2.2.111.34&version_app=12.24.6&vip=0';
+
+    var res = await rq({
+      url: url,
+      method: 'POST',
+      headers: { 'Cookie': cookie, 'User-Agent': UA_NETDISK, 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: '0',
+      as: 'text',
+      timeoutSec: 30
+    });
+    var json = parseJson(res.body);
+    if (!json) throw baiduError(null, res.status, '获取高速下载链接失败');
+    if (num(json.errno) !== 0) throw baiduError(json, res.status, '获取高速下载链接失败');
+
+    var urls = json.urls || [];
+    var cands = [];
+    for (var i = 0; i < urls.length; i++) {
+      var it = urls[i] || {};
+      var u = String(it.url || '');
+      if (!u) continue;
+      cands.push({ url: u, encrypt: it.encrypt === undefined ? 1 : Number(it.encrypt) });
+    }
+    var chosen = '';
+    // 直链候选顺序对齐原版 BaiduApi.kt:481-489：
+    //   ① 先取 encrypt=0（明文，无需 AES-CTR 解密），同组内 https 优先、但明文 http 也比加密通道强；
+    //   ② 全是加密通道时才退回第一个 https 候选（rank1 的 d2-ant 仍有尝试价值）；
+    //   ③ 最后兜底第一个候选。
+    var plain = [];
+    for (var a = 0; a < cands.length; a++) if (cands[a].encrypt === 0) plain.push(cands[a]);
+    plain.sort(function (x, y) {
+      return (/^https:/i.test(x.url) ? 0 : 1) - (/^https:/i.test(y.url) ? 0 : 1);
+    });
+    if (plain.length) chosen = plain[0].url;
+    if (!chosen) for (var b = 0; b < cands.length; b++) if (/^https:/i.test(cands[b].url)) { chosen = cands[b].url; break; }
+    if (!chosen && cands.length) chosen = cands[0].url;
+    if (!chosen) throw { code: 'NOT_FOUND', message: '未返回下载链接' };
+    return chosen;
+  }
+
+  /** 原版 deleteTransferred：appall 直链不依赖文件存活，取链后即时清理（失败不阻断） */
+  async function cleanup(path, cookie, bdstoken) {
+    try {
+      await deletePath(path, cookie, bdstoken);
+      if (String(path).indexOf(TEMP_DIR + '/') === 0) await deletePath(TEMP_DIR, cookie, bdstoken);
+    } catch (e) { /* 不阻断 */ }
+  }
+
+  async function deletePath(path, cookie, bdstoken) {
+    var body = 'filelist=' + enc('["' + path + '"]');
+    await rq({
+      url: PAN + '/api/filemanager?async=2&onnest=fail&opera=delete&bdstoken=' + enc(bdstoken) +
+        '&newVerify=1&clienttype=0&app_id=' + APP_ID + '&web=1',
+      method: 'POST',
+      headers: {
+        'Cookie': cookie,
+        'User-Agent': UA_NETDISK,
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'Referer': 'https://yun.baidu.com/disk/main'
+      },
+      body: body,
+      as: 'text',
+      timeoutSec: 20
+    });
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,30 @@
+{
+  "id": "pixiv",
+  "name": "Pixiv",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "Pixiv 插画/漫画：ajax 接口取每页原图（p0…pN，不做裁切）；ugoira 动图与小说如实报不支持；匿名只能取公开作品",
+  "author": "Mustard",
+  "match": [
+    "^https?://(?:www\\.)?pixiv\\.net/(?:[a-z]{2}/)?artworks/(\\d+)",
+    "^https?://(?:www\\.)?pixiv\\.net/i/(\\d+)",
+    "^https?://(?:www\\.)?pixiv\\.net/member_illust\\.php\\?[^\\s]*illust_id=(\\d+)",
+    "^https?://(?:www\\.)?pixiv\\.net/(?:[a-z]{2}/)?novel/"
+  ],
+  "permissions": [
+    "request:*.pixiv.net",
+    "request:*.pximg.net",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "timeoutSec": 40,
+  "login": {
+    "url": "https://www.pixiv.net/",
+    "domains": ["pixiv.net", "www.pixiv.net"],
+    "cookieDomains": ["pixiv.net"]
+  }
+}

@@ -1,0 +1,359 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>快手</title></head>
+<body>
+<script>
+/**
+ * 快手媒体插件（Mustard 插件规范 spec 1.0）—— 逐行对照 YunX 原版 KuaishouParser.kt
+ *
+ * 原版（Mustard/app/src/main/kotlin/com/mustard/app/data/network/video/KuaishouParser.kt）：
+ *   resolvePageUrl（跟随一次重定向）→ 把 /fw/long-video/ 换成 /fw/photo/ → GET 作品页
+ *   → 抠 window.INIT_STATE → 遍历所有 key 取第一个 photo 非空的对象
+ *   → caption / mainMvUrls[0].url / coverUrls[0].url / ext_params.atlas / userName / userId / headUrl / timestamp。
+ *
+ * 插件桥没有「只读 Location」的能力（HttpURLConnection 自动跟随），所以短链处理做成等价实现：
+ *   - 链接里已经带作品 id（/short-video/<id>、/fw/photo/<id>、/fw/long-video/<id>）→ 直接请求
+ *     `https://v.m.chenzhongtech.com/fw/photo/<id>`（这正是原版「展开 + 换成 photo 页」的终点）；
+ *   - 只有分享码（v.kuaishou.com/<码>、/f/<码>）→ 请求短链让宿主自动跟随，落地页本身就是作品页，
+ *     先就地解析 INIT_STATE；解析不到再从落地页里找作品 id 重请求一次。
+ *   UA 与 Referer 必须与原版一致（iOS UA + https://v.kuaishou.com/）：拿桌面 UA 请求会得到桌面 SPA，
+ *   里面根本没有 window.INIT_STATE，表现为「作品可能已删除或页面改版」这种误导性报错。
+ *
+ * 实测（2026-12-11，node 直连 + 与插件同口径的请求头）：
+ *   - `v.m.chenzhongtech.com/fw/photo/<id>` 200，页面带 window.INIT_STATE；
+ *   - INIT_STATE 的顶层 key 被**逐个字符平移**混淆过（`tusjoh.0sftu0{…`），但 key 无关紧要 ——
+ *     原版同样是「遍历 key，取第一个 photo 非空的 value」，所以结构照旧可用；
+ *   - photo.caption / photo.mainMvUrls[{cdn,url}] / photo.coverUrls / photo.userName / photo.userId /
+ *     photo.timestamp 全部就位；mainMvUrls[0].url 是 CDN 单文件 mp4（实测 206 + bytes 0-1/22221991/22MB）；
+ *   - photo.ext_params.atlas（{cdnList:[{cdn}], list:[路由…]}）本轮在 60 个公开作品里没抽到图集样本，
+ *     代码按原版结构实现，未联网验证（见交付报告「未验证项」）。
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return JSON.parse(N.session() || '{}'); } catch (e) { return {}; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      device: function (a) { try { return JSON.parse(N.device(JSON.stringify(a || {}))); } catch (e) { return {}; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  /* ───────────────────────────── 小工具 ───────────────────────────── */
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    payload.notice = payload.notice || '';
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message }, media: [], notice: message });
+  }
+  function log(m) { try { mustard.log('[kuaishou] ' + m); } catch (e) { /* 忽略 */ } }
+
+  function pick(o) {
+    if (!o) return null;
+    if (typeof o === 'object') return o;
+    try { return JSON.parse(o); } catch (e) { return null; }
+  }
+  function str(v) { return v === undefined || v === null ? '' : String(v); }
+
+  /* ── 原版 VideoHttp 常量（UA / Referer 必须一致） ── */
+  var UA_IPHONE = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+  var DEFAULT_REFERER = 'https://v.kuaishou.com/';
+
+  /* ───────────────── 全局超时预算（对齐 plugin.json 的 timeoutSec） ─────────────────
+     一次解析最多 3 个页面请求（落地页 + 找不到 id 时的重请求）= 最坏 60s，而宿主按
+     manifest 的 timeoutSec=40s 判超时。这里先扣一层预算：留 8 秒收尾，任何单个请求都不许
+     跨过 deadline；到点直接报「解析超时」，不要把慢网络说成风控。 */
+  var BUDGET_SEC = 40; /* ★ 必须与 plugin.json 的 timeoutSec 一致 */
+  var DEADLINE = Date.now() + (BUDGET_SEC - 8) * 1000;
+
+  function budgetLeftMs() { return DEADLINE - Date.now(); }
+  function timeoutError() {
+    var e = new Error('解析超时（网络慢或被风控）');
+    e.code = 'UNSUPPORTED';
+    e.timeout = true;
+    return e;
+  }
+  function isTimeout(e) { return !!(e && e.timeout); }
+
+  /** 所有请求都走这里：到点即抛超时；单个请求的 timeoutSec 取 min(原值, 剩余秒)，下限 4 秒 */
+  async function request(opts) {
+    var leftMs = budgetLeftMs();
+    if (leftMs <= 0) throw timeoutError();
+    var a = {}, k;
+    for (k in opts) { if (Object.prototype.hasOwnProperty.call(opts, k)) a[k] = opts[k]; }
+    a.timeoutSec = Math.max(4, Math.min(Number(opts && opts.timeoutSec) || 20, Math.floor(leftMs / 1000)));
+    return mustard.request(a);
+  }
+
+  /* ── 原版 VideoHttp.extractInlineJson：`window.INIT_STATE = {…}<\/script>` ──
+     INIT_STATE 里的字符串含 `}`，必须按引号状态做括号匹配。 */
+  function takeJson(text, marker) {
+    if (!text) return null;
+    var at = text.indexOf(marker);
+    if (at < 0) return null;
+    var start = text.indexOf('{', at);
+    if (start < 0) return null;
+    var depth = 0, inStr = false, esc = false;
+    for (var i = start; i < text.length; i++) {
+      var c = text.charAt(i);
+      if (inStr) {
+        if (esc) esc = false;
+        else if (c === '\\') esc = true;
+        else if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === '{') depth++;
+      else if (c === '}') { depth--; if (depth === 0) return text.slice(start, i + 1); }
+    }
+    return null;
+  }
+
+  /* ── 原版 KuaishouParser.firstUrl：CdnUrl 数组里取第一条有 url 的 ── */
+  function firstUrl(nodes) {
+    if (!nodes || !nodes.length) return null;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      var u = n && typeof n === 'object' ? str(n.url) : str(n);
+      if (u) return u;
+    }
+    return null;
+  }
+
+  /* ── 原版 jsonString：缺失或 JSON null 一律当空串 ── */
+  function jsonString(node, key) {
+    if (!node || node[key] === undefined || node[key] === null) return '';
+    return str(node[key]);
+  }
+
+  /* ───────────────────────── 页面与 INIT_STATE ───────────────────────── */
+
+  function headers(cookie) {
+    var h = { 'User-Agent': UA_IPHONE, 'Referer': DEFAULT_REFERER };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  function isVerifyPage(html) {
+    if (!html) return false;
+    if (html.indexOf('window.INIT_STATE') >= 0) return false;
+    return /验证码|安全验证|captcha|滑块|verify/i.test(html);
+  }
+
+  async function getPage(url, cookie) {
+    var r;
+    try {
+      r = await request({ url: url, headers: headers(cookie), as: 'text', timeoutSec: 20 });
+    } catch (e) {
+      if (isTimeout(e)) throw e;
+      throw { code: 'UNSUPPORTED', message: '快手作品页请求失败（网络超时，不是风控）：' + str(e && e.message) };
+    }
+    var status = (r && r.status) || 0;
+    if (status === 403 || status === 418 || status === 429) {
+      throw { code: 'BLOCKED', message: '快手作品页被风控拦截（HTTP ' + status + '）' };
+    }
+    if (status === 404 || status === 410) {
+      throw { code: 'NOT_FOUND', message: '快手作品不存在（HTTP ' + status + '）' };
+    }
+    return { status: status, body: (r && r.body) || '' };
+  }
+
+  /** 从 INIT_STATE 文本里取出第一个 photo 非空的作品对象（原版 findPhoto） */
+  function findPhoto(initText) {
+    var initState;
+    try { initState = JSON.parse(initText); }
+    catch (e) { throw { code: 'UNSUPPORTED', message: 'window.INIT_STATE 不是合法 JSON' }; }
+    var keys = Object.keys(initState || {});
+    for (var i = 0; i < keys.length; i++) {
+      var v = initState[keys[i]];
+      var photo = v && v.photo;
+      if (photo && typeof photo === 'object') return { photo: photo, keyCount: keys.length };
+    }
+    return null;
+  }
+
+  /* ───────────────────────── 图集（原版 atlasImageUrls） ───────────────────────── */
+
+  /** 由 CDN 域名 + 路由拼出直链；原版对 cdnList 随机取一条，这里固定取第一条以保证结果可复现 */
+  function atlasImageUrls(atlas) {
+    if (!atlas || typeof atlas !== 'object') return [];
+    var cdnList = atlas.cdnList || [];
+    var cdn = cdnList.length && cdnList[0] ? jsonString(cdnList[0], 'cdn') : '';
+    if (!cdn) return [];
+    var routes = atlas.list || [];
+    var out = [];
+    for (var i = 0; i < routes.length; i++) {
+      var route = str(routes[i]);
+      if (route) out.push('https://' + cdn + '/' + route);
+    }
+    return out;
+  }
+
+  /* ───────────────────────── 文件名（原版同名规则） ───────────────────────── */
+
+  function safeTitle(title, fallback) {
+    var t = str(title).replace(/[\\/:*?"<>|\r\n\t]/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!t) return fallback;
+    return t.slice(0, 80);
+  }
+  function fallbackName(id) {
+    if (id) return 'kuaishou_' + id;
+    return 'kuaishou_' + Date.now().toString(36);
+  }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url').trim();
+  if (!target) { fail('UNSUPPORTED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  try {
+    var session = {};
+    try { session = mustard.session() || {}; } catch (e) { session = {}; }
+    var cookie = str(session.cookie);
+
+    /* ① 先看链接里是否已经带作品 id（原版 resolvePageUrl 的终点就是 /fw/photo/<id>） */
+    var photoRe = /\/(?:short-video|fw\/photo|fw\/long-video|photo)\/([A-Za-z\d]+)/;
+    var m = photoRe.exec(target);
+    var id = m ? m[1] : '';
+    var shortCode = !id ? (/[?&/]([A-Za-z\d]{4,})\/?$/.exec(target) || [])[1] || '' : '';
+
+    var pageBody = '', pageStatus = 0;
+
+    if (id) {
+      var r1 = await getPage('https://v.m.chenzhongtech.com/fw/photo/' + id, cookie);
+      pageBody = r1.body; pageStatus = r1.status;
+    } else {
+      /* 分享码 / 短链：让宿主跟随 302，落地页通常已经是作品页 */
+      var r2 = await getPage(target, cookie);
+      pageBody = r2.body; pageStatus = r2.status;
+      if (pageBody.indexOf('window.INIT_STATE') < 0) {
+        /* 落地页没数据：从里面找作品 id 再按移动作品页请求一次（等价于原版先展开再请求） */
+        var mid = /\/(?:fw\/photo|short-video|photo)\/([A-Za-z\d]{6,})/.exec(pageBody) ||
+          /"photoId"\s*:\s*"([A-Za-z\d]{6,})"/.exec(pageBody) ||
+          /"photo_id"\s*:\s*"([A-Za-z\d]{6,})"/.exec(pageBody);
+        if (mid) {
+          id = mid[1];
+          var r3 = await getPage('https://v.m.chenzhongtech.com/fw/photo/' + id, cookie);
+          pageBody = r3.body; pageStatus = r3.status;
+        }
+      }
+    }
+
+    /* ② 抠 INIT_STATE（原版：找不到就是「拿到了非作品页 / 验证页 / 改版」） */
+    var initText = takeJson(pageBody, 'window.INIT_STATE');
+    if (!initText) {
+      if (isVerifyPage(pageBody)) {
+        fail('BLOCKED', '快手返回的是验证页（HTTP ' + pageStatus + '，' + pageBody.length + ' 字节），换网络或稍后再试');
+        return;
+      }
+      log('no INIT_STATE url=' + (id ? ('photo/' + id) : target).slice(0, 120) + ' status=' + pageStatus + ' len=' + pageBody.length);
+      fail('UNSUPPORTED', '快手页面里没有 window.INIT_STATE（作品可能已删除或页面改版；HTTP ' + pageStatus + '，' + pageBody.length + ' 字节）');
+      return;
+    }
+
+    var found = findPhoto(initText);
+    if (!found) {
+      fail('NOT_FOUND', 'window.INIT_STATE 里没有作品数据（作品可能已删除、私密或仅自己可见）');
+      return;
+    }
+    var photo = found.photo;
+
+    /* ③ 组装（原版：视频先入列，图集随后；两者可同时存在） */
+    var title = jsonString(photo, 'caption');
+    var videoUrl = firstUrl(photo.mainMvUrls);
+    var coverUrl = firstUrl(photo.coverUrls) || '';
+    var imageUrls = atlasImageUrls(photo.ext_params ? photo.ext_params.atlas : null);
+    var base = safeTitle(title, fallbackName(id));
+    var media = [];
+
+    if (videoUrl) {
+      media.push({
+        url: videoUrl,
+        kind: 'video',
+        quality: '',
+        name: base + '.mp4',
+        isHls: false,
+        headers: headers(cookie)
+      });
+    }
+    for (var i = 0; i < imageUrls.length; i++) {
+      media.push({
+        url: imageUrls[i],
+        kind: 'image',
+        quality: '',
+        name: base + '_' + (i + 1) + '.jpg',
+        headers: headers(cookie)
+      });
+    }
+
+    if (!media.length) {
+      fail('UNSUPPORTED', '快手作品里没有可下载的媒体（可能是不支持的形态：直播/长视频付费等）');
+      return;
+    }
+
+    /* ④ 元数据（原版同口径）：昵称里常见的 U+3164 是占位空白字符，原版也会先剥掉 */
+    var author = jsonString(photo, 'userName').replace(/\u3164/g, '').trim();
+    var uid = jsonString(photo, 'userId');
+    var ts = parseInt(photo.timestamp, 10) || 0;
+    if (ts > 10000000000) ts = Math.floor(ts / 1000);
+
+    var notices = [];
+    if (videoUrl && imageUrls.length) notices.push('快手作品同时含视频与图集，均已列出');
+    if (!videoUrl && imageUrls.length) notices.push('快手图集，共 ' + imageUrls.length + ' 张原图');
+    if (shortCode && !id) notices.push('分享码链接已按落地页解析');
+
+    log('ok media=' + media.length + ' photo=' + (id || '?'));
+    finish({
+      ok: true,
+      title: title || base,
+      cover: coverUrl || (imageUrls[0] || ''),
+      meta: {
+        platform: 'kuaishou',
+        title: title,
+        author: author,
+        authorId: uid,
+        cover: coverUrl || (imageUrls[0] || ''),
+        desc: title,
+        timestamp: ts,
+        quality: ''
+      },
+      media: media,
+      folder: title,
+      notice: notices.join('；')
+    });
+  } catch (e) {
+    if (e && e.code) fail(e.code, e.message);
+    else fail('UNSUPPORTED', '快手解析失败：' + str((e && e.message) || e));
+  }
+})();
+</script>
+</body>
+</html>

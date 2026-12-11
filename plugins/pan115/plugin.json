@@ -1,0 +1,35 @@
+{
+  "id": "pan115",
+  "name": "115 网盘",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "drive",
+  "description": "115 网盘：分享链接/口令 → 文件列表（webapi share/snap）与直链（share/downurl；网页端 50029 时退回转存+电脑端加密接口 proapi/app/chrome/downurl，RSA+XOR 私有协议用纯 JS 复刻）",
+  "match": [
+    "115(?:cdn|rc)?\\.com/s/sw",
+    "115(?:cdn|rc)?\\.com/sw[^\\s/]{8,}-"
+  ],
+  "permissions": [
+    "request",
+    "request:*.115.com",
+    "request:*.115cdn.com",
+    "request:*.115rc.com",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+  "login": {
+    "url": "https://115.com/",
+    "domains": [
+      "115.com",
+      "webapi.115.com"
+    ],
+    "cookieDomains": [
+      "115.com"
+    ],
+    "fresh": false
+  },
+  "timeoutSec": 40
+}

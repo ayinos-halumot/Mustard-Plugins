@@ -1,0 +1,32 @@
+{
+  "id": "ilanzou",
+  "name": "蓝奏云优享版",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "drive",
+  "description": "蓝奏云优享版：匿名分享列目录（apix /unproved/share/list，timestamp 为 AES-128-ECB 签名）+ 匿名取直链（/unproved/file/redirect 302）；409 风控页与原版一样只重放一次，不做自动过验；账号 appToken 从宿主 session 读，插件不做转存",
+  "match": [
+    "(?:^|[/.])ilanzou\\.(?:com|net|org|cn)/s/"
+  ],
+  "permissions": [
+    "request",
+    "request:*.ilanzou.com",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "login": {
+    "url": "https://www.ilanzou.com/",
+    "domains": [
+      "ilanzou.com"
+    ],
+    "cookieDomains": [
+      "ilanzou.com"
+    ],
+    "fresh": false,
+    "ua": "desktop"
+  },
+  "timeoutSec": 40
+}

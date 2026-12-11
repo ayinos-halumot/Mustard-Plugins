@@ -1,0 +1,507 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>蓝奏云优享版插件</title>
+<script>
+/**
+ * 宿主 facade 垫片：宿主只挂了 `window.mustardNative.*`（JSON 字符串进、JSON 字符串出），
+ * 插件规范写的是 `mustard.request({...})` / `mustard.finish({...})`。这里做对象 ↔ 字符串转换，
+ * 同步返回所以 `await` 同样成立；宿主若自己注入过 facade 就整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 蓝奏云优享版（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>[&pdir=d:<folderId>]  → { ok, drive:'ilanzou', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<fid>          → { ok, url, headers }
+ *
+ * 接口（对齐 YunX 的 ILanzouApi.kt / ILanzouConstants.kt）：
+ *   1) GET  https://apis.ilanzou.com/unproved/getUuid      拿设备 uuid（分享接口匿名也要）
+ *   2) GET  https://apix.ilanzou.com/unproved/share/list?uuid=…&devType=6&devCode=…&devModel=Chrome
+ *           &devVersion=125&appVersion=&timestamp=<AES>&extra=2&shareId=…&offset=1&limit=60[&folderId=N]
+ *      —— 分享页 JS 的 apiBaseURL 就是 apix，与个人盘 apis 不同主机；页大小固定 60，offset 从 1 起
+ *   3) GET  https://apix.ilanzou.com/unproved/file/redirect?downloadId=<AES(fileId|userId)>&enable=1
+ *           &devType=6&uuid=…&timestamp=<AES(ms)>&auth=<AES(fileId|ms)>&shareId=…  → 302 Location 即直链
+ *
+ * 时间戳与签名全部是 `AES-128-ECB/PKCS5 + hex`，密钥是 ILanzouConstants.AES_KEY（16 字节）。
+ * WebView 没有 SubtleCrypto 的 ECB，所以下面自带一份纯 JS AES-128（与 node crypto 对拍一致）。
+ *
+ * 与原版的差异（如实标注）：
+ *   - **人机校验**：原版 ILanzouApi 对 409 + text/html 的「访问验证」（ESA/acw_tc 风控页）只做
+ *     「原请求重放一次」，再失败就报错，**没有任何自动通过**；插件照此实现（重放一次 → BLOCKED）。
+ *     源码里注释「自动通过人机校验」的是**蓝奏云**（acw_sc__v2 可计算），不是优享版 —— 见 Lanzou 插件。
+ *   - **账号密码登录**：原版是原生表单 + `/unproved/login` 换 appToken（不走 Cookie）。插件侧只做匿名
+ *     分享（列目录 / 取直链都匿名可用），appToken 从 session 的 app_token/appToken 读；没有就不做转存。
+ *     转存接口 `/proved/file/transfer` 不在本契约（list/direct）范围内。
+ *   - 宿主 `mustard.request` 跟随重定向且拿不到 Location，所以 direct 直接把 redirect 端点地址交给下载器，
+ *     由下载器跟随 302；原版是自己读出 Location 再返回终址。
+ */
+(async function () {
+  var WEB = 'https://www.ilanzou.com';
+  var APIS = 'https://apis.ilanzou.com';
+  var APIX = 'https://apix.ilanzou.com';
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  var DEV_TYPE = '6';
+  var DEV_MODEL = 'Chrome';
+  var DEV_VERSION = '125';
+  var PAGE_SIZE = 60;
+  var MAX_PAGES = 200;
+  var AES_KEY = 'lanZouY-disk-app';
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+  function first() {
+    for (var i = 0; i < arguments.length; i++) {
+      var v = arguments[i];
+      if (typeof v === 'string' && v.trim() !== '') return v.trim();
+    }
+    return '';
+  }
+
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var shareUrl = q.get('url') || '';
+  var fidArg = q.get('fid') || '';
+  var pdirArg = q.get('pdir') || '';
+
+  if (!shareUrl) return fail('BAD_ARGS', '缺少 url（分享链接）');
+  var shareHost = hostOf(shareUrl);
+  if (!/(?:^|[.])ilanzou\.(?:com|net|org|cn)$/i.test(shareHost)) {
+    return fail('BAD_ARGS', '不是蓝奏云优享版域名：' + (shareHost || shareUrl));
+  }
+  var shareId = shareIdOf(shareUrl);
+  if (!shareId) return fail('BAD_ARGS', '不是蓝奏云优享版分享链接，取不到 /s/<shareId>：' + shareUrl);
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+  var notices = [];
+  var session = {};
+  var appToken = '';
+  var userId = '';
+
+  try {
+    session = await getSession();
+    appToken = pick(session, ['app_token', 'appToken', 'access_token', 'accessToken']);
+    userId = pick(session, ['user_id', 'userId', 'uid']);
+    if (action === 'list') {
+      var uuid = await deviceUuid();
+      var files = await shareList(shareId, pdirArg, uuid);
+      var title = await shareTitle(shareId);
+      done({
+        ok: true,
+        drive: 'ilanzou',
+        shareId: shareId,
+        title: title || '\u84dd\u594f\u4e91\u4f18\u4eab\u7248\u5206\u4eab',
+        files: files,
+        notice: notices.join('\n')
+      });
+      return;
+    }
+
+    if (/^d:/.test(fidArg)) {
+      throw { code: 'UNSUPPORTED', message: '蓝奏云优享版不支持文件夹直链：请传文件 fid（f: 开头）' };
+    }
+    var uuid2 = await deviceUuid();
+    var link = await shareDownload(shareId, fidArg, userId, uuid2);
+    done({
+      ok: true,
+      drive: 'ilanzou',
+      url: link.url,
+      filename: '',
+      headers: {
+        'User-Agent': UA,
+        'Referer': WEB + '/s/' + shareId,
+        'Origin': WEB
+      },
+      notice: notices.join('\n')
+    });
+  } catch (e) {
+    if (finished) return;
+    var extra = notices.length ? { notice: notices.join('\n') } : {};
+    fail((e && e.code) || 'NOT_FOUND', (e && e.message) || '蓝奏云优享版解析失败', extra);
+  }
+
+  // ------------------------------------------------------------------ AES-128-ECB（PKCS5）
+
+  function rotl8(x, n) { return ((x << n) | (x >> (8 - n))) & 0xff; }
+
+  function buildSbox() {
+    var sbox = new Array(256);
+    var p = 1, qq = 1;
+    do {
+      p = (p ^ (p << 1) ^ ((p & 0x80) ? 0x1b : 0)) & 0xff;
+      qq = (qq ^ (qq << 1)) & 0xff;
+      qq = (qq ^ (qq << 2)) & 0xff;
+      qq = (qq ^ (qq << 4)) & 0xff;
+      if (qq & 0x80) qq = (qq ^ 0x09) & 0xff;
+      sbox[p] = (qq ^ rotl8(qq, 1) ^ rotl8(qq, 2) ^ rotl8(qq, 3) ^ rotl8(qq, 4) ^ 0x63) & 0xff;
+    } while (p !== 1);
+    sbox[0] = 0x63;
+    return sbox;
+  }
+  // ★ 惰性初始化：var 初始化语句在 try 之后才执行，提前赋值会拿到 undefined
+  var SBOX = null;
+  function sboxTable() { if (!SBOX) SBOX = buildSbox(); return SBOX; }
+
+  function xtime(a) { return ((a << 1) ^ ((a & 0x80) ? 0x1b : 0)) & 0xff; }
+  function gmul(a, b) {
+    var r = 0;
+    while (b) {
+      if (b & 1) r ^= a;
+      a = xtime(a);
+      b >>= 1;
+    }
+    return r & 0xff;
+  }
+  function expandKey(key) {
+    var w = new Array(176);
+    for (var i = 0; i < 16; i++) w[i] = key[i] & 0xff;
+    var rcon = 1;
+    for (var j = 16; j < 176; j += 4) {
+      var t0 = w[j - 4], t1 = w[j - 3], t2 = w[j - 2], t3 = w[j - 1];
+      if (j % 16 === 0) {
+        var tmp = t0;
+        t0 = sboxTable()[t1] ^ rcon;
+        t1 = sboxTable()[t2];
+        t2 = sboxTable()[t3];
+        t3 = sboxTable()[tmp];
+        rcon = xtime(rcon);
+      }
+      w[j] = w[j - 16] ^ t0;
+      w[j + 1] = w[j - 15] ^ t1;
+      w[j + 2] = w[j - 14] ^ t2;
+      w[j + 3] = w[j - 13] ^ t3;
+    }
+    return w;
+  }
+  function addRoundKey(s, w, round) {
+    for (var i = 0; i < 16; i++) s[i] ^= w[round * 16 + i];
+  }
+  function subBytes(s) {
+    for (var i = 0; i < 16; i++) s[i] = sboxTable()[s[i]];
+  }
+  function shiftRows(s) {
+    var t = s.slice();
+    for (var r = 1; r < 4; r++) for (var c = 0; c < 4; c++) s[r + 4 * c] = t[r + 4 * ((c + r) % 4)];
+  }
+  function mixColumns(s) {
+    for (var c = 0; c < 4; c++) {
+      var i = 4 * c;
+      var a0 = s[i], a1 = s[i + 1], a2 = s[i + 2], a3 = s[i + 3];
+      s[i] = gmul(a0, 2) ^ gmul(a1, 3) ^ a2 ^ a3;
+      s[i + 1] = a0 ^ gmul(a1, 2) ^ gmul(a2, 3) ^ a3;
+      s[i + 2] = a0 ^ a1 ^ gmul(a2, 2) ^ gmul(a3, 3);
+      s[i + 3] = gmul(a0, 3) ^ a1 ^ a2 ^ gmul(a3, 2);
+    }
+  }
+  function utf8Bytes(str) {
+    var out = [];
+    for (var i = 0; i < str.length; i++) {
+      var c = str.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < str.length) {
+        var c2 = str.charCodeAt(++i);
+        var cp = 0x10000 + ((c - 0xd800) << 10) + (c2 - 0xdc00);
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return out;
+  }
+  function aesHex(plain) {
+    var key = utf8Bytes(AES_KEY);
+    var w = expandKey(key);
+    var data = utf8Bytes(String(plain));
+    var pad = 16 - (data.length % 16);
+    for (var i = 0; i < pad; i++) data.push(pad);
+    var out = '';
+    for (var off = 0; off < data.length; off += 16) {
+      var block = data.slice(off, off + 16);
+      addRoundKey(block, w, 0);
+      for (var round = 1; round < 10; round++) {
+        subBytes(block); shiftRows(block); mixColumns(block); addRoundKey(block, w, round);
+      }
+      subBytes(block); shiftRows(block); addRoundKey(block, w, 10);
+      for (var b = 0; b < 16; b++) out += ('0' + block[b].toString(16)).slice(-2);
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ 请求 / 参数
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+  function pick(sess, keys) {
+    if (!sess) return '';
+    var scopes = [sess, sess.extra, sess.ilanzou, sess.credentials, sess.auth];
+    for (var i = 0; i < scopes.length; i++) {
+      var o = scopes[i];
+      if (typeof o === 'string') {
+        try { o = JSON.parse(o); } catch (e) { continue; }
+      }
+      if (!o || typeof o !== 'object') continue;
+      for (var j = 0; j < keys.length; j++) {
+        var v = o[keys[j]];
+        if (typeof v === 'string' && v) return v;
+        if (typeof v === 'number' && v) return String(v);
+      }
+    }
+    return '';
+  }
+  function hostOf(url) {
+    try { return new URL(String(url)).host; } catch (e) { return ''; }
+  }
+  function shareIdOf(url) {
+    try {
+      var p = new URL(String(url).replace(/#[\s\S]*$/, '')).pathname.replace(/^\/+|\/+$/g, '');
+      if (p.indexOf('/') < 0) return p;
+      return p.split('/').pop() || '';
+    } catch (e) {
+      var m = /\/s\/([0-9A-Za-z_-]+)/.exec(String(url));
+      return m ? m[1] : '';
+    }
+  }
+
+  function commonHeaders() {
+    return {
+      'User-Agent': UA,
+      'Origin': WEB,
+      'Referer': WEB + '/',
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9',
+      'sec-ch-ua': '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"',
+      'sec-fetch-dest': 'empty',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-site': 'same-site'
+    };
+  }
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'NOT_FOUND', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'NOT_FOUND', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+  function parseJson(text) {
+    if (text && typeof text === 'object') return text;
+    try { return JSON.parse(text || ''); } catch (e) { return null; }
+  }
+
+  /** appToken 的特殊编码：标准 query 编码后把 %3A 还原成冒号 */
+  function encodeToken(v) {
+    return encodeURIComponent(String(v == null ? '' : v)).replace(/%3A/g, ':');
+  }
+  function query(parts) {
+    return parts.map(function (p) { return p[0] + '=' + encodeToken(p[1]); }).join('&');
+  }
+
+  function baseParams(uuid) {
+    return [
+      ['uuid', uuid],
+      ['devType', DEV_TYPE],
+      ['devCode', uuid],
+      ['devModel', DEV_MODEL],
+      ['devVersion', DEV_VERSION],
+      ['appVersion', ''],
+      ['timestamp', aesHex(String(Date.now()))],
+      ['extra', '2']
+    ];
+  }
+
+  /**
+   * 执行一次 apix/apis 调用。
+   * 409 + text/html = 站点访问验证（ESA/acw_tc 风控页）：原版重放一次，这里照做，仍失败就 BLOCKED。
+   */
+  async function call(url, what) {
+    var res = await rq({ url: url, method: 'GET', headers: commonHeaders(), as: 'text', timeoutSec: 25 });
+    var ct = '';
+    for (var k in res.headers || {}) if (k.toLowerCase() === 'content-type') ct = res.headers[k];
+    var body = typeof res.body === 'string' ? res.body : '';
+    if (res.status === 409 && /text\/html/i.test(ct)) {
+      res = await rq({ url: url, method: 'GET', headers: commonHeaders(), as: 'text', timeoutSec: 25 });
+      ct = '';
+      for (var k2 in res.headers || {}) if (k2.toLowerCase() === 'content-type') ct = res.headers[k2];
+      body = typeof res.body === 'string' ? res.body : '';
+      if (res.status === 409 || /text\/html/i.test(ct)) {
+        throw {
+          code: 'BLOCKED',
+          message: '\u84dd\u594f\u4f18\u4eab\u7248\u8bbf\u95ee\u9a8c\u8bc1\uff08ESA/acw_tc \u98ce\u63a7\u9875\uff09\u672a\u901a\u8fc7\uff1a\u539f\u7248\u4e5f\u53ea\u91cd\u653e\u4e00\u6b21\uff0c\u65e0\u81ea\u52a8\u901a\u8fc7\u80fd\u529b'
+        };
+      }
+    }
+    if (res.status === 401 || res.status === 403) {
+      throw { code: 'NEED_LOGIN', message: '蓝奏优享版登录态失效（HTTP ' + res.status + '）' };
+    }
+    var json = parseJson(body);
+    if (!json) throw { code: 'NOT_FOUND', message: what + ' 返回非 JSON（HTTP ' + res.status + '）' };
+    var code = json.code == null ? -1 : Number(json.code);
+    if (code === 200) return json;
+    if (code === -1 || code === -2) {
+      var msg = first(json.msg);
+      if (msg && msg.indexOf('\u65f6\u95f4') >= 0) {
+        throw { code: 'BAD_ARGS', message: '蓝奏优享版时间戳校验失败：' + msg };
+      }
+      throw { code: 'NEED_LOGIN', message: '蓝奏优享版' + (msg || '返回登录失效（code=' + code + '）') };
+    }
+    throw { code: 'NOT_FOUND', message: what + ' 失败：' + (first(json.msg) || ('code=' + code)) };
+  }
+
+  async function deviceUuid() {
+    var cached = pick(session, ['uuid', 'device_uuid']);
+    if (cached && /^[0-9A-Za-z_-]{8,128}$/.test(cached)) return cached;
+    var url = APIS + '/unproved/getUuid?' + query(baseParams(''));
+    var json = await call(url, '获取设备标识');
+    var uuid = first(json.uuid);
+    if (!uuid || !/^[0-9A-Za-z_-]{8,128}$/.test(uuid)) {
+      throw { code: 'NOT_FOUND', message: '蓝奏优享版没有返回合法设备标识' };
+    }
+    return uuid;
+  }
+
+  function mapItem(it) {
+    if (Number(it.fileType) === 2) {
+      var folderId = first(String(it.folderId == null ? '' : it.folderId));
+      if (!folderId || folderId === '0') return null;
+      return {
+        fid: 'd:' + folderId,
+        name: first(it.folderName, it.name) || folderId,
+        size: 0,
+        isDir: true
+      };
+    }
+    var fileId = first(String(it.fileId == null ? '' : it.fileId));
+    if (!fileId || fileId === '0') return null;
+    var kb = Number(it.fileSize || 0);
+    return {
+      fid: 'f:' + fileId,
+      name: first(it.fileName, it.name) || fileId,
+      size: isFinite(kb) ? kb * 1024 : 0,
+      isDir: false
+    };
+  }
+
+  async function shareList(sid, pdir, uuid) {
+    var folderId = '';
+    if (pdir) folderId = pdir.indexOf('d:') === 0 ? pdir.slice(2) : (/^[0-9]+$/.test(pdir) ? pdir : '');
+    var all = [];
+    var seen = {};
+    var page = 1;
+    while (page <= MAX_PAGES) {
+      var params = baseParams(uuid);
+      params.push(['shareId', sid]);
+      if (folderId) params.push(['folderId', folderId]);
+      params.push(['offset', String(page)]);
+      params.push(['limit', String(PAGE_SIZE)]);
+      var json = await call(APIX + '/unproved/share/list?' + query(params), '分享列目录');
+      var list = Array.isArray(json.list) ? json.list : null;
+      if (!list || !list.length) break;
+      var added = 0;
+      for (var i = 0; i < list.length; i++) {
+        var f = mapItem(list[i] || {});
+        if (!f || seen[f.fid]) continue;
+        seen[f.fid] = 1;
+        all.push(f);
+        added++;
+      }
+      if (!added) break;
+      var totalPage = Number(json.totalPage || 0);
+      if (totalPage > 0 && page >= totalPage) break;
+      if (totalPage <= 0 && list.length < PAGE_SIZE) break;
+      page++;
+    }
+    return all;
+  }
+
+  async function shareTitle(sid) {
+    try {
+      var res = await rq({
+        url: WEB + '/s/' + sid,
+        method: 'GET',
+        headers: { 'User-Agent': UA, 'Accept': 'text/html,*/*' },
+        as: 'text',
+        timeoutSec: 15
+      });
+      var body = typeof res.body === 'string' ? res.body : '';
+      var m = /<title>([^<]*)<\/title>/i.exec(body);
+      if (m) {
+        var t = m[1].replace(/\s*-\s*\u84dd\u594f\u4e91\u4f18\u4eab\u7248\s*$/g, '').trim();
+        if (t) return t;
+      }
+    } catch (e) { /* 标题拿不到不算失败 */ }
+    return '';
+  }
+
+  async function shareDownload(sid, fid, uid, uuid) {
+    var fileId = fid.replace(/^f:/, '');
+    if (!fileId) throw { code: 'BAD_ARGS', message: 'fid 不合法：' + fid };
+    var ts = Date.now();
+    var params = [
+      ['downloadId', aesHex(fileId + '|' + (uid || ''))],
+      ['enable', '1'],
+      ['devType', DEV_TYPE],
+      ['uuid', uuid],
+      ['timestamp', aesHex(String(ts))],
+      ['auth', aesHex(fileId + '|' + ts)],
+      ['shareId', sid]
+    ];
+    // 该端点回 302，Location 才是 CDN 直链。宿主 request 跟随重定向且拿不到 Location，
+    // 所以直接把 redirect 端点交给下载器（它会继续跟 302）；这样也不必把 CDN 域名写进 permissions。
+    return { url: APIX + '/unproved/file/redirect?' + query(params) };
+  }
+})();
+</script>

@@ -1,0 +1,261 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Pixiv</title></head>
+<body>
+<script>
+/**
+ * Pixiv 媒体插件（Mustard 插件规范 spec 1.0）
+ *
+ * 对照 YunX 原版 data/network/video/PixivParser.kt：
+ *  - 作品信息：GET https://www.pixiv.net/ajax/illust/{id}（标题 illustTitle / 作者 userName / 类型 illustType）
+ *  - 每页原图：GET https://www.pixiv.net/ajax/illust/{id}/pages → body[].urls.original（p0…pN）
+ *  - illustType==2（ugoira）→ UNSUPPORTED（原版刻意不做合成，只给明确提示）
+ *  - 匿名也能解析，但只能拿到公开作品；R18/受限作品服务端直接返回 error
+ *  - i.pximg.net 有防盗链：媒体 headers 必须带 Referer: https://www.pixiv.net/
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层：宿主只给 mustardNative 时，补一个同形状的 mustard ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return N.session(); } catch (e) { return ''; } },
+      setting: function (k) { try { return N.setting(String(k)); } catch (e) { return ''; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  /* ───────────────────────────── 小工具 ───────────────────────────── */
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+  function msgOf(e) { return String((e && e.message) || e); }
+  function pick(o) {
+    if (!o) return null;
+    if (typeof o === 'object') return o;
+    try { return JSON.parse(o); } catch (e) { return null; }
+  }
+  function isObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message) {
+    finish({ ok: false, error: { code: code, message: message } });
+  }
+
+  /* ───────────────────────────── 常量 ───────────────────────────── */
+
+  var REFERER = 'https://www.pixiv.net/';
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  function sess() {
+    var s = {};
+    try { s = pick(mustard.session()) || {}; } catch (e) { s = {}; }
+    return s;
+  }
+  var cookie = String(sess().cookie || '');
+
+  /** ajax 接口的请求头（原版 apiHeaders） */
+  function apiHeaders() {
+    var h = { 'User-Agent': UA, 'Referer': REFERER, 'Accept': 'application/json' };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+  /** 原图 CDN 只校验 Referer；带上 Cookie 无害（原版 mediaHeaders） */
+  function mediaHeaders() {
+    var h = { 'User-Agent': UA, 'Referer': REFERER };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  /** https 归一（明文链接在宿主网络层会被直接拦下） */
+  function secure(u) {
+    if (!u) return '';
+    if (u.indexOf('//') === 0) return 'https:' + u;
+    if (u.indexOf('http://') === 0) return 'https://' + u.slice(7);
+    return u;
+  }
+
+  /** 从原图地址取扩展名（Pixiv 有 jpg / png / gif，不能一律当 jpg） */
+  function extensionOf(url) {
+    var path = String(url).split('?')[0].split('/').pop() || '';
+    var ext = path.lastIndexOf('.') > 0 ? path.slice(path.lastIndexOf('.') + 1) : '';
+    return (ext && ext.length <= 4) ? ext.toLowerCase() : 'jpg';
+  }
+
+  /**
+   * 缩略图：原版 VideoMedia 没有 thumbnail 字段（即留空），结果页会直接去拉 4K 原图。
+   * 这里给 Pixiv CDN 的 360×360 缩略形态：把 `/img-original/` 换成
+   * `/c/360x360_70/img-master/`，文件名换成该页固定存在的母版 `{id}_p{n}_master1200.jpg`
+   * （`/c/` 前缀由 CDN 现裁）。形态对不上（例如已经是 img-master）就返回空串，不硬拼。
+   */
+  function thumbnailOf(url) {
+    var u = String(url || '').split('?')[0];
+    var m = /^(https?:\/\/[^/]+\/)(?:img-original\/)?(.*\/)(\d+_p\d+)\.(?:jpg|jpeg|png|gif)$/i.exec(u);
+    if (!m) return '';
+    return m[1] + 'c/360x360_70/img-master/' + m[2] + m[3] + '_master1200.jpg';
+  }
+
+  /** 等价于宿主 DownloadPathPolicy.sanitizeName：非法字符换 _、去首尾空白、截断 */
+  function sanitize(name) {
+    var s = String(name || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim();
+    return s.length > 120 ? s.slice(0, 120) : s;
+  }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url');
+  if (!target) { fail('UNSUPPORTED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  // 小说：原版不支持（新版小说页是另一套接口），这里给出明确提示而不是静默失败
+  if (/pixiv\.net\/(?:[a-z]{2}\/)?novel\//i.test(target)) {
+    fail('UNSUPPORTED', 'Pixiv 小说（novel）不支持：本插件只解析插画/漫画作品');
+    return;
+  }
+
+  // 作品号：artworks/<id>、i/<id>（短地址）、member_illust.php?illust_id=<id>
+  var m = /pixiv\.net\/(?:[a-z]{2}\/)?artworks\/(\d+)/i.exec(target)
+    || /pixiv\.net\/i\/(\d+)/i.exec(target)
+    || /illust_id=(\d+)/i.exec(target);
+  if (!m) {
+    fail('UNSUPPORTED', '识别不出 Pixiv 作品号（支持 /artworks/<id>、/i/<id>、member_illust.php?illust_id=<id>）');
+    return;
+  }
+  var id = m[1];
+
+  try {
+    /* ① 作品信息 */
+    var r1 = await mustard.request({
+      url: 'https://www.pixiv.net/ajax/illust/' + id,
+      headers: apiHeaders(), as: 'json', timeoutSec: 20
+    });
+    var info = pick(r1.body);
+    if (!isObject(info)) {
+      fail('BLOCKED', 'Pixiv 返回了非 JSON 响应（HTTP ' + (r1.status || 0) + '），可能被风控拦截');
+      return;
+    }
+    if (info.error) {
+      var message = String(info.message || '');
+      var low = message.toLowerCase();
+      // 服务端用同一个 error 字段表达「作品不存在」「登录态失效」「受限作品」
+      var needsLogin = low.indexOf('login') >= 0 || low.indexOf('session') >= 0;
+      if (low.indexOf('not found') >= 0) {
+        fail('NOT_FOUND', '作品不存在或已删除');
+      } else if (needsLogin) {
+        fail('NEED_LOGIN', 'Pixiv 登录态已失效：请在账号页重新登录后再试');
+      } else if (!cookie) {
+        fail('NEED_LOGIN', '该作品需要登录后才能解析（匿名只能取公开作品）：请在账号页登录 Pixiv 后再试');
+      } else {
+        fail('BLOCKED', 'Pixiv 解析失败：' + message);
+      }
+      return;
+    }
+
+    var body = isObject(info.body) ? info.body : null;
+    if (!body) { fail('BLOCKED', 'Pixiv 返回的数据里没有作品信息（页面结构可能变了）'); return; }
+
+    // illustType: 0 插画 / 1 漫画 / 2 动图（ugoira）
+    if (Number(body.illustType) === 2) {
+      fail('UNSUPPORTED', 'Pixiv 动图（ugoira）不支持：它是 zip 帧包 + 帧时长表，需要合成才能播放；与原版一致，直接给出提示而不产出打不开的文件');
+      return;
+    }
+
+    /* ② 每页原图 */
+    var pages = [];
+    try {
+      var r2 = await mustard.request({
+        url: 'https://www.pixiv.net/ajax/illust/' + id + '/pages',
+        headers: apiHeaders(), as: 'json', timeoutSec: 20
+      });
+      var j2 = pick(r2.body);
+      if (isObject(j2) && Array.isArray(j2.body)) pages = j2.body;
+    } catch (e) { pages = []; }
+
+    // 原版：标题字段是 illustTitle，title 常为空或占位
+    var title = String(body.illustTitle || body.title || '');
+    var fileBase = sanitize(title).slice(0, 80) || ('pixiv_' + id);
+    var mh = mediaHeaders();
+
+    var media = [];
+    for (var i = 0; i < pages.length; i++) {
+      var u = secure(pages[i] && pages[i].urls && pages[i].urls.original);
+      if (!u) continue;
+      media.push({
+        url: u,
+        kind: 'image',
+        quality: '原图',
+        name: fileBase + '_' + (i + 1) + '.' + extensionOf(u),
+        thumbnail: thumbnailOf(u),
+        headers: mh,
+        index: i + 1
+      });
+    }
+
+    // 兜底：pages 拿不到时用作品信息里的首图（至少能下一张）
+    if (!media.length) {
+      var first = secure(body.urls && body.urls.original);
+      if (first) {
+        media.push({
+          url: first, kind: 'image', quality: '原图',
+          name: fileBase + '.' + extensionOf(first),
+          thumbnail: thumbnailOf(first), headers: mh, index: 1
+        });
+      }
+    }
+
+    if (!media.length) { fail('NOT_FOUND', '这个作品没有可下载的图片页'); return; }
+
+    var total = media.length;
+    for (var k = 0; k < media.length; k++) media[k].total = total;
+
+    var authorId = String(body.userId || '');
+    if (authorId === 'null') authorId = '';
+
+    var notices = [];
+    if (!cookie) notices.push('未登录：只能解析公开作品（R18/受限作品需要 Pixiv 登录态）');
+    if (total > 1) notices.push('多页作品，共 ' + total + ' 张原图');
+
+    finish({
+      ok: true,
+      title: title || ('pixiv ' + id),
+      cover: media[0].url,
+      meta: {
+        platform: 'pixiv',
+        title: title || ('pixiv ' + id),
+        author: String(body.userName || ''),
+        authorId: authorId,
+        quality: '原图'
+      },
+      media: media,
+      folder: fileBase,
+      notice: notices.join('；')
+    });
+  } catch (e) {
+    fail('UNSUPPORTED', 'Pixiv 请求失败（网络超时，不是风控）：' + msgOf(e));
+  }
+})();
+</script>
+</body>
+</html>

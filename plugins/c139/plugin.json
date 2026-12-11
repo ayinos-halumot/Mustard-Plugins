@@ -1,0 +1,43 @@
+{
+  "id": "c139",
+  "name": "139 云盘",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "drive",
+  "description": "139 云盘（中国移动·和彩云）：分享链接/口令 → 文件列表与 OBS 预签名直链（getOutLinkInfoV6 / dlFromOutLinkV3，请求响应 AES-CBC 加密，mcloud-sign 按明文签名）",
+  "match": [
+    "^https?://yun\\.139\\.com/shareweb/",
+    "/\\*[^\\s]{1,64}:/"
+  ],
+  "permissions": [
+    "request",
+    "request:*.139.com",
+    "request:*.10086.cn",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Mobile Safari/537.36",
+  "login": {
+    "url": "https://yun.139.com/m/#/login",
+    "domains": [
+      "yun.139.com",
+      "mail.10086.cn"
+    ],
+    "cookieDomains": [
+      "139.com",
+      "10086.cn"
+    ],
+    "fresh": false
+  },
+  "settings": [
+    {
+      "key": "device_id",
+      "label": "设备标识（32 位十六进制，留空则按本机信息推导）",
+      "type": "input",
+      "default": ""
+    }
+  ],
+  "timeoutSec": 40
+}

@@ -1,0 +1,49 @@
+{
+  "id": "pan123",
+  "name": "123 云盘",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "drive",
+  "description": "123 云盘：分享链接 → 文件列表（匿名 /b/api/share/get）与 CDN 直链（/b/api/share/download/info，需登录 Bearer + auth-key/auth-value 签名，设备标识 loginuuid 持久复用）",
+  "match": [
+    "123(?:865|pan)\\.(?:com|cn)/s/",
+    "share\\.123pan\\.cn/123pan/",
+    "api/srr\\?sk="
+  ],
+  "permissions": [
+    "request",
+    "request:*.123pan.cn",
+    "request:*.123pan.com",
+    "request:*.123865.com",
+    "request:*.123684.com",
+    "request:*.cjjd19.com",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36",
+  "login": {
+    "url": "https://yun.123pan.cn/",
+    "domains": [
+      "yun.123pan.cn",
+      "login.123pan.cn",
+      "www.123pan.com"
+    ],
+    "cookieDomains": [
+      "123pan.cn",
+      "123pan.com"
+    ],
+    "fresh": false,
+    "script": "try{var t=localStorage.getItem('authorToken');if(t){localStorage.setItem('access_token',t)}}catch(e){}"
+  },
+  "settings": [
+    {
+      "key": "login_uuid",
+      "label": "设备标识 loginuuid（32 位十六进制，留空则按本机信息推导）",
+      "type": "input",
+      "default": ""
+    }
+  ],
+  "timeoutSec": 40
+}

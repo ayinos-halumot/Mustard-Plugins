@@ -1,0 +1,36 @@
+{
+  "id": "acfun",
+  "name": "AcFun",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "AcFun：取 ?quickViewId=videoInfo_new&ajaxpipe=1 页面里的 window.videoInfo，解开两层转义后从 ksPlayJson.adaptationSet[0].representation 取 m3u8（默认第 4 档 = 原版口径，可在设置里改成最高档），按 isHls 交给宿主 HLS 下载路径",
+  "author": "Mustard",
+  "match": [
+    "^https?://([a-z0-9-]+\\.)?acfun\\.cn/.*(?:ac=|/ac)\\d+"
+  ],
+  "permissions": [
+    "request:*.acfun.cn",
+    "request:*.acfun.com",
+    "session",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "timeoutSec": 40,
+  "settings": [
+    {
+      "key": "qualityIndex",
+      "label": "清晰度档位（0=最高，决定 m3u8 取第几档；原版固定取第 4 档 → 填 3）",
+      "type": "select",
+      "default": "3",
+      "options": [
+        { "value": "0", "label": "第 1 档（最高，通常是 1080P+）" },
+        { "value": "1", "label": "第 2 档（通常是 1080P）" },
+        { "value": "2", "label": "第 3 档（通常是 720P）" },
+        { "value": "3", "label": "第 4 档（原版默认，通常是 540P）" },
+        { "value": "4", "label": "第 5 档（通常是 360P）" }
+      ]
+    }
+  ]
+}

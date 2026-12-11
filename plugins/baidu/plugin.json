@@ -1,0 +1,32 @@
+{
+  "id": "baidu",
+  "name": "百度网盘",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "drive",
+  "description": "百度网盘：分享链接列文件（share/verify + xpan/share list，支持子目录与提取码）与取直链（share/transfer 转存临时目录 → locatedownload appall 明文直链），登录态用 BDUSS",
+  "match": [
+    "^https?://pan\\.baidu\\.com/s/"
+  ],
+  "permissions": [
+    "request",
+    "request:*.baidu.com",
+    "request:*.baidupcs.com",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+  "login": {
+    "url": "https://pan.baidu.com/",
+    "domains": [
+      "baidu.com"
+    ],
+    "cookieDomains": [
+      "baidu.com"
+    ],
+    "fresh": false
+  },
+  "timeoutSec": 40
+}

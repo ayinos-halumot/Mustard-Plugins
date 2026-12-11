@@ -1,0 +1,873 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>115 网盘插件</title>
+<script>
+/**
+ * 宿主 facade 垫片：宿主只挂了 `window.mustardNative.*`（JSON 字符串进、JSON 字符串出），
+ * 插件规范写的是对象入 / 对象出。这里做转换，同步返回因而 `await` 也成立；宿主自己注入过就整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 115 网盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接或口令>[&pwd=访问码][&pdir=目录cid]   → { ok, drive:'pan115', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接或口令>&fid=<文件id>               → { ok, url, headers }
+ *
+ * 对齐 YunX（Pan115Api.kt / Pan115Constants.kt / Pan115Crypto.kt）：
+ *   1) 列目录 GET  webapi.115.com/share/snap?share_code=<code>&receive_code=<码>&offset=&limit=100
+ *                 &asc=0&cid=<目录 cid>&format=json
+ *      —— **游客可调**（原版 Pan115ResolveRepository.kt:39 + getSharePage 均无登录校验，未登录只是不带 Cookie），
+ *         有登录态时带上 Cookie，Referer 用 `https://115cdn.com/s/<code>?password=<码>&`；
+ *      —— data.list[]（fc==0 是目录，目录 id 取 cid、文件取 fid）、data.userinfo.user_id（取直链必需）、
+ *         data.shareinfo.share_title。
+ *   2) 网页直链 GET  webapi.115.com/share/downurl?dl=1&user_id=&share_code=&file_id=[&receive_code=]
+ *      —— **必须用客户端 UA**（`Mozilla/5.0 115Browser/<版本>`，版本太低直接 50029）；响应头会下发
+ *         900 秒 CDN Cookie，直链必须带上（缺它 CDN 403 no cookie value）。
+ *   3) 大文件兜底（原版 downloadViaTempTransfer）：转存到自己网盘的临时目录 → 按文件名认领新文件拿
+ *      pickcode → 走电脑端加密接口 POST proapi.115.com/app/chrome/downurl?t=<unix秒>
+ *      body `data=<Pan115Crypto.encode({pickcode}, key)>`，响应用同一个 key 解回 JSON。
+ *   4) 加密（Pan115Crypto）：RSA(1024,e=65537) 分块 + 12/4 两段 XOR + 反转，密钥表 144 字节内置常量。
+ *      这里用 BigInt 做 modPow（WebView 全支持），不引任何外部库。
+ *
+ * 与原版的差异：转存的临时文件**不会自动清理**——插件只有「解析」这一刻，没有下载完成回调，
+ * 所以响应里带 notice 说明文件被转存到哪个目录，由用户在 115 里自行删除。
+ * 另外原版每次新建 `tr_<时间戳>` 子目录，这里改成固定子目录 `Mustard临时转存/tr_mustard` 复用（同名覆盖），
+ * 否则每解析一次大文件就在个人盘留一个新目录。
+ */
+(function () {
+  // ---------------------------------------------------------------- 常量（对齐 Pan115Constants.kt）
+  var API = 'https://webapi.115.com';
+  var SHARE_SNAP_URL = API + '/share/snap';
+  var SHARE_DOWNLOAD_URL = API + '/share/downurl';
+  var SHARE_RECEIVE_URL = API + '/share/receive';
+  var FILES_URL = API + '/files';
+  var FILE_ADD_URL = API + '/files/add';
+  var APP_DOWNLOAD_URL = 'https://proapi.115.com/app/chrome/downurl';
+  var APP_VERSION_URL = 'https://appversion.115.com/1/web/1.0/api/chrome';
+
+  var REFERER = 'https://115.com/';
+  var DOWNLOAD_REFERER = 'https://115.com/';
+  var SHARE_HOST = 'https://115cdn.com';
+  var WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
+  var CLIENT_UA_VERSION_FALLBACK = '36.0.1';
+  var AID_PERSONAL = '1';
+  var ROOT_CID = '0';
+  var PAGE_LIMIT = 100;
+  var TEMP_DIR_NAME = 'Mustard临时转存';
+  // 转存子目录固定名（原版每次 `tr_<时间戳>` 新建且从不清理，个人盘会越堆越多；这里固定复用同一个）
+  var TEMP_SUB_NAME = 'tr_mustard';
+
+  var ERR_LOGIN = 990001;
+  var ERR_NEED_CODE = 4100012;
+  var ERR_WRONG_CODE = 4100008;
+  var ERR_SHARE_GONE = 4100026;
+  var ERR_WEB_SIZE_LIMIT = 50028;
+  var ERR_CLIENT_TOO_OLD = 50029;
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    if (payload && payload.ok) note('完成');
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+  function note(text) {
+    try {
+      if (typeof document === 'undefined') return;
+      var el = document.getElementById('status');
+      if (!el) {
+        el = document.createElement('p');
+        el.id = 'status';
+        el.style.cssText = "font:14px/1.5 -apple-system,'PingFang SC',sans-serif;color:#666;padding:12px";
+        (document.body || document.documentElement).appendChild(el);
+      }
+      el.textContent = text;
+    } catch (e) { /* 无 UI 环境（测试）时忽略 */ }
+  }
+
+  // 上面的 var 初始化必须先于主流程执行，所以主流程包在 main() 里、脚本末尾调用
+  async function main() {
+    var q = new URLSearchParams(location.search);
+    var action = q.get('action') || 'list';
+    var shareText = (q.get('url') || '').trim();
+    var fidArg = q.get('fid') || '';
+    var cidArg = q.get('pdir') || q.get('cid') || ROOT_CID;
+
+    if (!shareText) return fail('BAD_ARGS', '缺少 url（分享链接或口令）');
+    if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+    if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+    var parsed = parseShare(shareText, q);
+    if (!parsed) return fail('BAD_ARGS', '不是 115 分享链接/口令，取不到 share_code：' + shareText);
+
+    try {
+      var session = await getSession();
+      var cookie = cookieOf(session);
+      // 与原版一致：列目录（share/snap）与网页直链（share/downurl）都允许未登录
+      // （Pan115ResolveRepository.kt:39「列目录与取直链都允许在未登录下调用」，Pan115Api.getSharePage 全程无登录校验）。
+      // 只有「转存到个人盘」这一步才必须登录 Cookie（UID/SEID/KID），缺登录时由下面的大文件兜底分支报 NEED_LOGIN。
+      var loggedIn = !!cookieValue(cookie, 'UID');
+
+      var clientUa = await clientUserAgent();
+      note('正在读取分享…');
+      var page = await sharePage(parsed.shareCode, parsed.password, cidArg, cookie, 0, 1);
+      if (!page.userId) {
+        return fail('NOT_FOUND', '115 分享取不到分享者 user_id（分享可能已失效或访问码不对）');
+      }
+
+      if (action === 'list') {
+        var files = page.files.slice(0);
+        var total = page.total;
+        var offset = files.length;
+        while (files.length > 0 && files.length < (total || 1e9) && files.length % PAGE_LIMIT === 0 && offset < 5000) {
+          var more = await sharePage(parsed.shareCode, parsed.password, cidArg, cookie, offset, 1);
+          if (!more.files.length) break;
+          files = files.concat(more.files);
+          offset = files.length;
+          if (more.files.length < PAGE_LIMIT) break;
+        }
+        note('已列出 ' + files.length + ' 项');
+        return done({
+          ok: true,
+          drive: 'pan115',
+          shareId: parsed.shareCode,
+          title: page.title || parsed.shareCode,
+          files: files.map(function (f) { return { fid: f.fid, name: f.name, size: f.size, isDir: f.isDir }; })
+        });
+      }
+
+      // ---- direct ----
+      var target = null;
+      for (var i = 0; i < page.files.length; i++) {
+        if (page.files[i].fid === fidArg) { target = page.files[i]; break; }
+      }
+      if (!target && String(cidArg) !== ROOT_CID) {
+        // 托管方给的 fid 可能来自另一层：回到分享根再找一次
+        var dirPage = await sharePage(parsed.shareCode, parsed.password, ROOT_CID, cookie, 0, 1);
+        for (var j = 0; j < dirPage.files.length; j++) {
+          if (dirPage.files[j].fid === fidArg) { target = dirPage.files[j]; break; }
+        }
+        if (dirPage.userId) page.userId = dirPage.userId;
+      }
+      if (!target) return fail('NOT_FOUND', '分享里找不到 fid=' + fidArg + '（子目录请带 ?pdir=<目录 cid>）');
+      if (target.isDir) return fail('BAD_ARGS', '这是文件夹，不是文件：' + target.name);
+
+      note('正在取直链…');
+      var notice = '';
+      var link = null;
+      var webError = null;
+      try {
+        link = await webDownloadLink(parsed.shareCode, parsed.password, page.userId, target, cookie, clientUa);
+      } catch (e) {
+        webError = e;
+      }
+      if (!link) {
+        // 网页端拒发（大文件 50029 / 50028）→ 转存 + 电脑端加密通道：这一步必须登录个人盘，游客到此为止
+        if (!loggedIn) {
+          return fail('NEED_LOGIN',
+            '该文件超过网页端直链限制，需要先转存到个人盘再走电脑端接口取链：请先在宿主里登录 115 账号（Cookie 里要有 UID/SEID/KID）',
+            webError && webError.message ? { detail: String(webError.message) } : undefined);
+        }
+        var app = await appChannelLink(parsed.shareCode, parsed.password, target, cookie, clientUa);
+        link = app.link;
+        notice = app.notice;
+      }
+      if (!link) {
+        if (webError) throw webError;
+        return fail('BLOCKED', '115 没有返回直链（分享失效或风控）');
+      }
+
+      var headers = { 'User-Agent': clientUa, 'Referer': DOWNLOAD_REFERER };
+      // 直链 CDN 只认响应头下发的 900 秒 Cookie；登录 Cookie 一起带上（原版 mergeCookies 同款）
+      var dlCookie = mergeCookies(cookie, link.cookie);
+      if (dlCookie) headers['Cookie'] = dlCookie;
+      var out = {
+        ok: true,
+        drive: 'pan115',
+        url: link.url,
+        filename: target.name,
+        size: target.size,
+        headers: headers
+      };
+      if (notice) out.notice = notice;
+      done(out);
+    } catch (e) {
+      if (finished) return;
+      var code = (e && e.code) || 'BLOCKED';
+      fail(code, (e && e.message) || '115 解析失败');
+    }
+  }
+
+  // ---------------------------------------------------------------- 链接/口令识别（对齐 ShareLinkParser.kt）
+
+  /**
+   * 支持：
+   *   https://115.com/s/<code>?password=xxxx      （115cdn.com / 115rc.com 同）
+   *   https://115.com/<code>-<访问码>/            （口令形式，如 /sws8lxs36jf-n307/）
+   *   ?kouling=<口令或链接>  / ?pwd= / ?password=
+   */
+  function parseShare(text, params) {
+    var source = params.get('kouling') || text;
+    var code = '', password = '';
+
+    var m = String(source).match(/115(?:cdn|rc)?\.com\/s\/(sw[\w]+)/i);
+    if (m) code = m[1];
+    if (!code) {
+      m = String(source).match(/115(?:cdn|rc)?\.com\/(sw[\w]{8,})-([\w]{4,8})/i);
+      if (m) { code = m[1]; password = m[2]; }
+    }
+    if (!code) {
+      // 裸口令：sw + 至少 8 位 + 中划线 + 4~8 位访问码
+      m = String(source).match(/\b(sw[\w]{8,})-([\w]{4,8})\b/);
+      if (m) { code = m[1]; password = m[2]; }
+    }
+    if (!code) return null;
+
+    var fromParam = (params.get('pwd') || params.get('password') || params.get('passcode') || '').trim();
+    if (fromParam) password = fromParam;
+    if (!password) {
+      try {
+        var u = new URL(String(source).match(/https?:\/\/\S+/)[0]);
+        var v = u.searchParams.get('password') || u.searchParams.get('pwd') || '';
+        if (v) password = v;
+      } catch (e) { /* 非链接 */ }
+    }
+    if (!password) {
+      m = String(source).match(/(?:访问码|提取码|密码)\s*[：:]\s*([\w]{4,8})/);
+      if (m) password = m[1];
+    }
+    return { shareCode: code, password: password };
+  }
+
+  // ---------------------------------------------------------------- 115 接口
+
+  function shareReferer(code, pwd) {
+    return pwd ? (SHARE_HOST + '/s/' + code + '?password=' + pwd + '&') : (SHARE_HOST + '/s/' + code);
+  }
+
+  /** 分享列目录：GET /share/snap */
+  async function sharePage(shareCode, pwd, cid, cookie, offset, pageNo) {
+    var url = SHARE_SNAP_URL +
+      '?share_code=' + encodeURIComponent(shareCode) +
+      '&receive_code=' + encodeURIComponent(pwd || '') +
+      '&offset=' + (offset || 0) +
+      '&limit=' + PAGE_LIMIT +
+      '&asc=0&cid=' + encodeURIComponent(cid || ROOT_CID) +
+      '&format=json';
+    var res = await rq({
+      url: url,
+      method: 'GET',
+      headers: baseHeaders(cookie, shareReferer(shareCode, pwd), WEB_UA),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res, '分享列表');
+    checkState(json, '分享列表');
+
+    var data = json.data || {};
+    var shareInfo = data.shareinfo || {};
+    var userInfo = data.userinfo || {};
+    var list = data.list || [];
+    var files = [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i] || {};
+      var fid = it.fid || '';
+      var isDir = Number(it.fc === undefined ? (fid ? 1 : 0) : it.fc) === 0;
+      var id = isDir ? (it.cid || '') : fid;
+      if (!id) continue;
+      files.push({
+        fid: String(id),
+        name: it.n || '',
+        size: isDir ? 0 : Number(it.s || 0),
+        isDir: isDir,
+        pickCode: it.pc || ''
+      });
+    }
+    return {
+      files: files,
+      total: Number(data.count || 0),
+      userId: String(userInfo.user_id || ''),
+      title: String(shareInfo.share_title || ''),
+      shareState: Number(data.share_state === undefined ? (shareInfo.share_state || 0) : data.share_state)
+    };
+  }
+
+  /** 网页端分享直链：GET /share/downurl（必须客户端 UA；响应头下发 CDN Cookie） */
+  async function webDownloadLink(shareCode, pwd, userId, file, cookie, clientUa) {
+    if (!userId) throw { code: 'NOT_FOUND', message: '115 取直链缺少分享者 user_id' };
+    var url = SHARE_DOWNLOAD_URL +
+      '?dl=1' +
+      '&user_id=' + encodeURIComponent(userId) +
+      '&share_code=' + encodeURIComponent(shareCode) +
+      '&file_id=' + encodeURIComponent(file.fid) +
+      (pwd ? ('&receive_code=' + encodeURIComponent(pwd)) : '');
+    var res = await rq({
+      url: url,
+      method: 'GET',
+      headers: baseHeaders(cookie, shareReferer(shareCode, pwd), clientUa),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res, '分享直链');
+    checkState(json, '分享直链');
+    var data = json.data || {};
+    var fileUrl = data.file_url_302 || data.file_url || ((data.url || {}).url) || '';
+    if (!fileUrl) {
+      throw { code: 'BLOCKED', message: '115 网页端没有下发直链（大文件会被 50029/50028 拒绝）' };
+    }
+    return { url: fileUrl, cookie: downloadCookie(res.headers) };
+  }
+
+  /**
+   * 大文件兜底：转存到临时目录 → 按文件名认领新文件（拿 pickcode）→ 电脑端加密接口取链。
+   * 不用 host 的 /files/download（网页端对大文件一律 50028），走 proapi 私有协议。
+   */
+  async function appChannelLink(shareCode, pwd, file, cookie, clientUa) {
+    note('网页端拒绝，正在转存后走电脑端通道…');
+    var tempRoot = await ensureTempRoot(cookie);
+    // 固定子目录复用：已存在就沿用，同名旧副本由本次转存覆盖/复用（不再每次 tr_<ts> 新建）
+    var subCid = await ensureChildDir(tempRoot, TEMP_SUB_NAME, cookie);
+    if (!subCid) throw { code: 'BLOCKED', message: '115 建临时目录失败' };
+
+    await receiveShare(shareCode, pwd, file, subCid, cookie);
+    var newFile = await waitNewFile(subCid, file.name, cookie);
+    if (!newFile || !newFile.pickCode) {
+      throw { code: 'BLOCKED', message: '115 转存后没有找到新文件（可能同名或转存失败）' };
+    }
+
+    var link = await appDownloadLink(newFile.pickCode, cookie, clientUa);
+    return {
+      link: link,
+      notice: '该文件超过网页端直链限制，已转存到「' + TEMP_DIR_NAME + '/' + TEMP_SUB_NAME +
+        '」后用电脑端接口取链；这个目录是固定复用的，同名旧副本会被覆盖，插件不做自动清理，需要时请自行在 115 里删除。'
+    };
+  }
+
+  /** 在个人盘 pid 下复用同名子目录，不存在才创建 */
+  async function ensureChildDir(pid, name, cookie) {
+    var url = FILES_URL + '?aid=' + AID_PERSONAL + '&cid=' + encodeURIComponent(pid || ROOT_CID) +
+      '&o=user_ptime&asc=0&offset=0&show_dir=1&limit=' + PAGE_LIMIT +
+      '&snap=0&natsort=1&record_open_time=1&count_folders=1&format=json';
+    var res = await rq({ url: url, method: 'GET', headers: baseHeaders(cookie, REFERER, WEB_UA), as: 'text', timeoutSec: 25 });
+    var json = parseJson(res, '个人盘列表');
+    checkState(json, '个人盘列表');
+    var list = json.data || [];
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i] || {};
+      if (!it.fid && it.n === name && it.cid) return String(it.cid);
+    }
+    return await createDir(pid, name, cookie);
+  }
+
+  async function ensureTempRoot(cookie) {
+    var cid = await ensureChildDir(ROOT_CID, TEMP_DIR_NAME, cookie);
+    if (!cid) throw { code: 'BLOCKED', message: '115 建临时目录失败' };
+    return cid;
+  }
+
+  async function createDir(pid, name, cookie) {
+    var res = await rq({
+      url: FILE_ADD_URL,
+      method: 'POST',
+      headers: baseHeaders(cookie, REFERER, WEB_UA, true),
+      body: form({ pid: pid || ROOT_CID, cname: name }),
+      as: 'text',
+      timeoutSec: 20
+    });
+    var json = parseJson(res, '建目录');
+    checkState(json, '建目录');
+    // 有的接口把结果放 data 内层，两层都读（原版 createDir 注释同款）
+    var data = json.data || {};
+    return String(data.cid || data.cate_id || json.cid || json.cate_id || '');
+  }
+
+  async function receiveShare(shareCode, pwd, file, toCid, cookie) {
+    var res = await rq({
+      url: SHARE_RECEIVE_URL,
+      method: 'POST',
+      headers: baseHeaders(cookie, REFERER, WEB_UA, true),
+      body: form({
+        share_code: shareCode,
+        receive_code: pwd || '',
+        file_id: file.fid,
+        cid: toCid || ROOT_CID
+      }),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res, '转存');
+    checkState(json, '转存');
+  }
+
+  /** 转存后列表有延迟：最多 5 次、每次 500ms，按文件名（含「名字(1).ext」重名形态）认领 */
+  async function waitNewFile(cid, name, cookie) {
+    var base = name.replace(/\.[^.]*$/, '');
+    var ext = name.indexOf('.') >= 0 ? name.substring(name.lastIndexOf('.') + 1) : '';
+    for (var attempt = 0; attempt < 5; attempt++) {
+      if (attempt > 0) await sleep(500);
+      var url = FILES_URL + '?aid=' + AID_PERSONAL + '&cid=' + encodeURIComponent(cid) +
+        '&o=user_ptime&asc=0&offset=0&show_dir=1&limit=' + PAGE_LIMIT +
+        '&snap=0&natsort=1&record_open_time=1&count_folders=1&format=json';
+      var json;
+      try {
+        var res = await rq({ url: url, method: 'GET', headers: baseHeaders(cookie, REFERER, WEB_UA), as: 'text', timeoutSec: 20 });
+        json = parseJson(res, '转存结果');
+        checkState(json, '转存结果');
+      } catch (e) {
+        continue;
+      }
+      var list = json.data || [];
+      for (var i = 0; i < list.length; i++) {
+        var it = list[i] || {};
+        if (!it.fid) continue;
+        var hit = it.n === name || (it.n && it.n.indexOf(base + '(') === 0 && (ext ? it.n.indexOf('.' + ext) > 0 : it.n.charAt(it.n.length - 1) === ')'));
+        if (hit) return { fid: String(it.fid), name: it.n, pickCode: it.pc || '' };
+      }
+    }
+    return null;
+  }
+
+  /** 电脑端直链：POST proapi.115.com/app/chrome/downurl?t=<unix秒>，body data=<加密 JSON> */
+  async function appDownloadLink(pickCode, cookie, clientUa) {
+    if (!pickCode) throw { code: 'BLOCKED', message: '115 缺少 pickcode，无法走电脑端取链' };
+    var key = randomKey16();
+    var payload = JSON.stringify({ pickcode: pickCode });
+    var data = Crypto.encode(payload, key);
+    var url = APP_DOWNLOAD_URL + '?t=' + Math.floor(Date.now() / 1000);
+    var res = await rq({
+      url: url,
+      method: 'POST',
+      headers: baseHeaders(cookie, DOWNLOAD_REFERER, clientUa, true),
+      body: form({ data: data }),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res, '电脑端取链');
+    checkState(json, '电脑端取链');
+    var encrypted = json.data;
+    if (!encrypted || typeof encrypted !== 'string') {
+      throw { code: 'BLOCKED', message: '115 电脑端接口没有返回加密 data' };
+    }
+    var decoded = JSON.parse(Crypto.decode(encrypted, key));
+    var keys = Object.keys(decoded || {});
+    for (var i = 0; i < keys.length; i++) {
+      var info = decoded[keys[i]];
+      if (!info || typeof info !== 'object') continue;
+      var fileUrl = info.url && info.url.url ? info.url.url : '';
+      if (fileUrl) {
+        return { url: fileUrl, cookie: downloadCookie(res.headers) };
+      }
+    }
+    throw { code: 'BLOCKED', message: '115 电脑端响应里没有 url' };
+  }
+
+  // ---------------------------------------------------------------- 请求/响应工具
+
+  function baseHeaders(cookie, referer, ua, formBody) {
+    var h = {
+      'User-Agent': ua || WEB_UA,
+      'Accept': 'application/json, text/plain, */*',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Referer': referer || REFERER
+    };
+    if (formBody) h['Content-Type'] = 'application/x-www-form-urlencoded; charset=utf-8';
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  function form(obj) {
+    var out = [];
+    for (var k in obj) out.push(encodeURIComponent(k) + '=' + encodeURIComponent(String(obj[k] == null ? '' : obj[k])));
+    return out.join('&');
+  }
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'BLOCKED', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'BLOCKED', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(res, what) {
+    var text = typeof res.body === 'string' ? res.body : JSON.stringify(res.body || {});
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      throw { code: 'BLOCKED', message: what + '返回非 JSON（HTTP ' + res.status + '）：' + String(text).slice(0, 120) };
+    }
+  }
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function mergeCookies() {
+    var parts = [];
+    for (var i = 0; i < arguments.length; i++) {
+      if (arguments[i]) parts.push(String(arguments[i]));
+    }
+    return parts.join('; ');
+  }
+
+  /** 响应头里下发的「下载专用 Cookie」：挑 path 绑定对象路径的那条（不是 WAF 的 acw_tc） */
+  function downloadCookie(headers) {
+    if (!headers) return '';
+    var raw = headers['set-cookie'] || headers['Set-Cookie'] || '';
+    if (!raw) return '';
+    var parts = String(raw).split(';');
+    var fallback = '';
+    var current = '';
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i].trim();
+      if (!seg) continue;
+      if (/^path=/i.test(seg)) {
+        var p = seg.substring(5).trim();
+        if (current && p && p !== '/') return current;
+        continue;
+      }
+      if (seg.indexOf('=') > 0 && !/^(expires|domain|path|max-age|secure|httponly|samesite)$/i.test(seg.split('=')[0])) {
+        fallback = fallback || seg;
+        current = seg;
+      }
+    }
+    return fallback;
+  }
+
+  function cookieOf(session) {
+    if (!session) return '';
+    var raw = session.cookie || session.cookies || session.Cookie || '';
+    if (typeof raw === 'string') return raw;
+    if (raw && typeof raw === 'object') {
+      return Object.keys(raw).map(function (k) { return k + '=' + raw[k]; }).join('; ');
+    }
+    return '';
+  }
+
+  function cookieValue(cookie, name) {
+    if (!cookie) return '';
+    var parts = String(cookie).split(';');
+    for (var i = 0; i < parts.length; i++) {
+      var kv = parts[i].trim();
+      if (kv.indexOf(name + '=') === 0) {
+        var v = kv.substring(name.length + 1);
+        if (v) return v;
+      }
+    }
+    return '';
+  }
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  /** 客户端 UA：版本从 appversion 接口拉最新（免登录），失败用兜底版本 */
+  async function clientUserAgent() {
+    try {
+      var res = await rq({ url: APP_VERSION_URL, method: 'GET', headers: { 'Accept': 'application/json, text/plain, */*' }, as: 'text', timeoutSec: 8 });
+      var json = JSON.parse(typeof res.body === 'string' ? res.body : '{}');
+      var v = json && json.data && json.data.win ? json.data.win.version_code || json.data.win.version : '';
+      v = String(v || '').trim();
+      if (v && /^[0-9][0-9.]{0,15}$/.test(v)) return 'Mozilla/5.0 115Browser/' + v;
+    } catch (e) { /* 用兜底版本 */ }
+    return 'Mozilla/5.0 115Browser/' + CLIENT_UA_VERSION_FALLBACK;
+  }
+
+  /** 成功判定：state==true；失败按 errno 归类（文档 §7） */
+  function checkState(json, what) {
+    if (json && json.state === true) return;
+    var errno = Number((json && (json.errno !== undefined ? json.errno : json.errNo)) || 0);
+    var msg = (json && (json.error || json.msg || json.message)) || '';
+    if (errno === ERR_LOGIN) throw { code: 'NEED_LOGIN', message: '115 登录态失效（errno 990001）：请重新登录' };
+    if (errno === ERR_NEED_CODE) throw { code: 'BLOCKED', message: '115 分享需要访问码：请带上链接里的访问码' };
+    if (errno === ERR_WRONG_CODE) throw { code: 'BLOCKED', message: '115 访问码错误' };
+    if (errno === ERR_SHARE_GONE) throw { code: 'NOT_FOUND', message: '115 分享不存在或已取消' };
+    if (errno === ERR_CLIENT_TOO_OLD) throw { code: 'BLOCKED', message: '115 判定客户端版本过低（50029）：需要走电脑端通道' };
+    if (errno === ERR_WEB_SIZE_LIMIT) throw { code: 'BLOCKED', message: '115 文件超出网页端限制（50028）：需要走电脑端通道' };
+    if (/登录|login|990001/i.test(msg)) throw { code: 'NEED_LOGIN', message: '115 需要登录：' + msg };
+    throw { code: 'BLOCKED', message: '115 ' + what + '失败' + (errno ? '（errno ' + errno + '）' : '') + (msg ? '：' + msg : '') };
+  }
+
+  // ---------------------------------------------------------------- 115 电脑端加密（对齐 Pan115Crypto.kt）
+
+  var Crypto = (function () {
+    var KEY_TABLE = [
+      0xf0, 0xe5, 0x69, 0xae, 0xbf, 0xdc, 0xbf, 0x8a,
+      0x1a, 0x45, 0xe8, 0xbe, 0x7d, 0xa6, 0x73, 0xb8,
+      0xde, 0x8f, 0xe7, 0xc4, 0x45, 0xda, 0x86, 0xc4,
+      0x9b, 0x64, 0x8b, 0x14, 0x6a, 0xb4, 0xf1, 0xaa,
+      0x38, 0x01, 0x35, 0x9e, 0x26, 0x69, 0x2c, 0x86,
+      0x00, 0x6b, 0x4f, 0xa5, 0x36, 0x34, 0x62, 0xa6,
+      0x2a, 0x96, 0x68, 0x18, 0xf2, 0x4a, 0xfd, 0xbd,
+      0x6b, 0x97, 0x8f, 0x4d, 0x8f, 0x89, 0x13, 0xb7,
+      0x6c, 0x8e, 0x93, 0xed, 0x0e, 0x0d, 0x48, 0x3e,
+      0xd7, 0x2f, 0x88, 0xd8, 0xfe, 0xfe, 0x7e, 0x86,
+      0x50, 0x95, 0x4f, 0xd1, 0xeb, 0x83, 0x26, 0x34,
+      0xdb, 0x66, 0x7b, 0x9c, 0x7e, 0x9d, 0x7a, 0x81,
+      0x32, 0xea, 0xb6, 0x33, 0xde, 0x3a, 0xa9, 0x59,
+      0x34, 0x66, 0x3b, 0xaa, 0xba, 0x81, 0x60, 0x48,
+      0xb9, 0xd5, 0x81, 0x9c, 0xf8, 0x6c, 0x84, 0x77,
+      0xff, 0x54, 0x78, 0x26, 0x5f, 0xbe, 0xe8, 0x1e,
+      0x36, 0x9f, 0x34, 0x80, 0x5c, 0x45, 0x2c, 0x9b,
+      0x76, 0xd5, 0x1b, 0x8f, 0xcc, 0xc3, 0xb8, 0xf5
+    ];
+    var LONG_KEY = [0x78, 0x06, 0xad, 0x4c, 0x33, 0x86, 0x5d, 0x18, 0x4c, 0x01, 0x3f, 0x46];
+    var MODULUS_HEX = '8686980c0f5a24c4b9d43020cd2c22703ff3f450756529058b1cf88f09b86021' +
+      '36477198a6e2683149659bd122c33592fdb5ad47944ad1ea4d36c6b172aad633' +
+      '8c3bb6ac6227502d010993ac967d1aef00f0c8e038de2e4d3bc2ec368af2e9f1' +
+      '0a6f1eda4f7262f136420c07c331b871bf139f74f3010e3c4fe57df3afb71683';
+    var MODULUS = BigInt('0x' + MODULUS_HEX);
+    var EXPONENT = 65537n;
+    var RSA_ENCODE_BLOCK = 117;
+    var RSA_BLOCK = 128;
+
+    function deriveKey(seed, size) {
+      var out = [];
+      for (var i = 0; i < size; i++) {
+        var left = KEY_TABLE[size * i];
+        var right = KEY_TABLE[size * (size - 1 - i)];
+        out.push(((((seed[i % seed.length] & 0xff) + left) & 0xff) ^ right) & 0xff);
+      }
+      return out;
+    }
+
+    function xorTransform(data, key) {
+      var offset = data.length % 4, i;
+      for (i = 0; i < offset; i++) data[i] = (data[i] ^ key[i % key.length]) & 0xff;
+      for (i = offset; i < data.length; i++) data[i] = (data[i] ^ key[(i - offset) % key.length]) & 0xff;
+      return data;
+    }
+
+    function symmetricEncode(data, key) {
+      xorTransform(data, deriveKey(key, 4));
+      data.reverse();
+      xorTransform(data, LONG_KEY);
+      return data;
+    }
+
+    function symmetricDecode(data, key, salt) {
+      xorTransform(data, deriveKey(salt, 12));
+      data.reverse();
+      xorTransform(data, deriveKey(key, 4));
+      return data;
+    }
+
+    function bytesToBigInt(bytes) {
+      var hex = '';
+      for (var i = 0; i < bytes.length; i++) hex += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+      return hex ? BigInt('0x' + hex) : 0n;
+    }
+
+    function bigIntToBytes(value, len) {
+      var hex = value.toString(16);
+      if (hex.length % 2) hex = '0' + hex;
+      var out = [];
+      for (var i = 0; i < hex.length; i += 2) out.push(parseInt(hex.substr(i, 2), 16));
+      while (out.length < len) out.unshift(0);
+      if (out.length > len) out = out.slice(out.length - len);
+      return out;
+    }
+
+    function modPow(base, exp, mod) {
+      var result = 1n, b = base % mod, e = exp;
+      while (e > 0n) {
+        if (e & 1n) result = (result * b) % mod;
+        b = (b * b) % mod;
+        e >>= 1n;
+      }
+      return result;
+    }
+
+    /** PKCS#1 v1.5 填充后按公钥指数分块 modPow（参考实现的 rsaEncrypt：填充位是 0xff） */
+    function rsaEncrypt(input) {
+      var out = [], offset = 0;
+      while (offset < input.length) {
+        var size = Math.min(RSA_ENCODE_BLOCK, input.length - offset);
+        var block = [];
+        for (var i = 0; i < RSA_BLOCK; i++) block.push(0xff);
+        block[0] = 0;
+        block[1] = 2;
+        var separator = RSA_BLOCK - size - 1;
+        block[separator] = 0;
+        for (var j = 0; j < size; j++) block[separator + 1 + j] = input[offset + j] & 0xff;
+        var enc = bigIntToBytes(modPow(bytesToBigInt(block), EXPONENT, MODULUS), RSA_BLOCK);
+        for (var k = 0; k < enc.length; k++) out.push(enc[k]);
+        offset += size;
+      }
+      return out;
+    }
+
+    /** 服务端用私钥「加密」，这里按同一指数还原后剥 PKCS#1 填充（参考实现的 rsaDecrypt） */
+    function rsaDecrypt(input) {
+      var out = [], offset = 0;
+      while (offset < input.length) {
+        var size = Math.min(RSA_BLOCK, input.length - offset);
+        var block = input.slice(offset, offset + size);
+        var plain = bigIntToBytes(modPow(bytesToBigInt(block), EXPONENT, MODULUS), RSA_BLOCK);
+        var start = -1;
+        for (var i = 2; i < plain.length; i++) {
+          if (plain[i] === 0) { start = i + 1; break; }
+        }
+        if (start < 1 || start >= plain.length + 1) throw new Error('115 响应缺少 RSA 分隔符');
+        for (var j = start; j < plain.length; j++) out.push(plain[j]);
+        offset += size;
+      }
+      return out;
+    }
+
+    /** 明文 → 请求体 data（base64）：key(16B) ‖ 对称加密后的 payload，整体 RSA 分块加密 */
+    function encode(payload, key) {
+      if (key.length !== 16) throw new Error('115 下载协议 key 必须 16 字节');
+      var body = symmetricEncode(utf8Bytes(payload), key);
+      var plain = key.slice(0);
+      for (var i = 0; i < body.length; i++) plain.push(body[i]);
+      return b64encode(rsaEncrypt(plain));
+    }
+
+    /** 响应 data（base64）→ 明文：RSA 还原 → 去前 16 字节 salt → 用我们的 key 解 */
+    function decode(data, key) {
+      if (key.length !== 16) throw new Error('115 下载协议 key 必须 16 字节');
+      var decrypted = rsaDecrypt(b64decode(data));
+      if (decrypted.length <= 16) throw new Error('115 下载响应长度不足');
+      var salt = decrypted.slice(0, 16);
+      var body = decrypted.slice(16);
+      symmetricDecode(body, key, salt);
+      return utf8Decode(body);
+    }
+
+    function utf8Bytes(s) {
+      if (typeof TextEncoder !== 'undefined') return Array.from(new TextEncoder().encode(String(s)));
+      var out = [], i, c;
+      for (i = 0; i < s.length; i++) {
+        c = s.charCodeAt(i);
+        if (c < 0x80) out.push(c);
+        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+        else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+      }
+      return out;
+    }
+
+    function utf8Decode(bytes) {
+      if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+      var s = '', i = 0;
+      while (i < bytes.length) {
+        var b = bytes[i++];
+        if (b < 0x80) s += String.fromCharCode(b);
+        else if (b >= 0xc0 && b < 0xe0) s += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i++] & 0x3f));
+        else if (b >= 0xe0 && b < 0xf0) s += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f));
+        else s += '\ufffd';
+      }
+      return s;
+    }
+
+    return {
+      encode: encode,
+      decode: decode,
+      // 供自检：表与派生 key（测试里与参考实现对表）
+      _internal: { deriveKey: deriveKey, xorTransform: xorTransform, KEY_TABLE: KEY_TABLE, LONG_KEY: LONG_KEY, rsaEncrypt: rsaEncrypt, rsaDecrypt: rsaDecrypt }
+    };
+  })();
+
+  var B64C = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+  function b64encode(bytes) {
+    var out = '', i = 0;
+    for (; i + 2 < bytes.length; i += 3) {
+      var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out += B64C.charAt((n >> 18) & 63) + B64C.charAt((n >> 12) & 63) + B64C.charAt((n >> 6) & 63) + B64C.charAt(n & 63);
+    }
+    var rest = bytes.length - i;
+    if (rest === 1) {
+      var n1 = bytes[i] << 16;
+      out += B64C.charAt((n1 >> 18) & 63) + B64C.charAt((n1 >> 12) & 63) + '==';
+    } else if (rest === 2) {
+      var n2 = (bytes[i] << 16) | (bytes[i + 1] << 8);
+      out += B64C.charAt((n2 >> 18) & 63) + B64C.charAt((n2 >> 12) & 63) + B64C.charAt((n2 >> 6) & 63) + '=';
+    }
+    return out;
+  }
+
+  function b64decode(str) {
+    var clean = String(str).replace(/[^\w+/=]/g, '');
+    var out = [], buf = 0, bits = 0, i, idx, ch;
+    for (i = 0; i < clean.length; i++) {
+      ch = clean.charAt(i);
+      if (ch === '=') break;
+      idx = B64C.indexOf(ch);
+      if (idx < 0) continue;
+      buf = (buf << 6) | idx;
+      bits += 6;
+      if (bits >= 8) { bits -= 8; out.push((buf >> bits) & 0xff); }
+    }
+    return out;
+  }
+
+  // 说明：UTF-8 编解码只在 Crypto 模块内部使用（见上面 Crypto 里的 utf8Bytes / utf8Decode）。
+  // 这里原本还有一份同名副本，没有调用点，且其中 utf8Bytes 引用 `Crypto._internal.utf8Bytes`——
+  // 宿主并不提供 `Crypto._internal` 这个字段，是永远走不到的死分支，已删除。
+
+  function randomKey16() {
+    var out = [];
+    var c = typeof crypto !== 'undefined' && crypto.getRandomValues ? crypto : null;
+    if (c) {
+      var buf = new Uint8Array(16);
+      c.getRandomValues(buf);
+      for (var i = 0; i < 16; i++) out.push(buf[i]);
+      return out;
+    }
+    for (var j = 0; j < 16; j++) out.push(Math.floor(Math.random() * 256));
+    return out;
+  }
+
+  main();
+})();
+</script>
+<body>
+  <p id="status" style="font:14px/1.5 -apple-system,'PingFang SC',sans-serif;color:#666;padding:12px">正在解析…</p>
+</body>

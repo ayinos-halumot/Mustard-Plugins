@@ -1,0 +1,1009 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>蓝奏云插件</title>
+<script>
+/**
+ * 宿主 facade 垫片：宿主只挂了 `window.mustardNative.*`（JSON 字符串进、JSON 字符串出），
+ * 插件规范写的是 `mustard.request({...})` / `mustard.finish({...})`。这里做对象 ↔ 字符串转换，
+ * 同步返回所以 `await` 同样成立；宿主若自己注入过 facade 就整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 蓝奏云（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>&pwd=<可选>&pdir=<目录fid>   → { ok, drive:'lanzou', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<文件id>&pdir=<可选,该文件所在目录fid> → { ok, url, headers }
+ *
+ * pdir 语义（宿主契约）：pdir 为空/缺省列根目录；非空时列该层内容。蓝奏的子目录本身就是一条分享页
+ * （页面里 <div class="mbxfolder"><a href="/b0xxxx">…），所以 pdir 直接映射成 origin/<子目录id> 再解析，
+ * 逐层可递归。列表里目录条目 isDir=true、fid=子目录 id（宿主拿它当 pdir 再调 list）；
+ * 文件的 fid 与根目录同义（每个文件都有自己的 origin/<id> 落地页），同层 direct 直接用。
+ *
+ * 蓝奏没有 JSON 分享接口，全部靠**页面正则**解析（对齐 YunX 的 LanzouApi.kt）：
+ *   1) 落地页：`<title>` 取标题；`filemoreajax` / `class="filemore"` 判文件夹；
+ *      `function down_p(` / `请输入密码` / `id="pwbox"` / `input_password` 判是否需要提取码；
+ *      文件分享取 `ajaxm.php?file=N`，文件夹分享取 JS 里的 `lx` / `fid` / `t` / `k` 四个参数。
+ *   2) 文件夹分页：POST {origin}/filemoreajax.php  {lx, fid, t, k, pwd, pg}
+ *      zt=1 有数据 / zt=2 结束 / zt=3 密码错误 / zt=4 请求太频繁（退避后重试同一页，最多 2 次）。
+ *      成员 id 可能带 `?` 签名参数：裸 id 做 fid，完整地址进 fidToken ——
+ *      文件夹里的文件必须用成员自己的地址二次落地，否则拿不到 sign。
+ *   3) 取链：先在成员页找同源 `<iframe src>`（文件夹成员页就是 `/fn?...`），跟进后在页面里找
+ *      `url : '...ajax(m|file).php?file=N'`（跨域也行）/ `domain1`/`domain2` / 绝对地址，
+ *      最后才回退同源 `ajaxm.php`（带密码）/ `ajaxfile.php`（不带密码）—— 与原版同一优先级。
+ *      参数：新版把 `data:{action:'downprocess',sign:…}` 放在对象里，旧版是 `var wp_sign`。
+ *      带密码 → {action, sign, kd, p}；不带密码 → {action, signs, websignkey, websign, kd, ves}。
+ *   4) 应答 `{zt, dom, url, inf}` → 跳转地址 `{dom}/file/{url}`。
+ *   5) 探测跳转地址（原版 probeAndVerify）：下载节点可能先返回 acw_sc__v2 人机校验页，
+ *      按固定位置重排 + 掩码异或算出 Cookie 后重放；再遇到「验证并下载」确认页就提交
+ *      `{node}/ajax.php {file, el:2, sign}` 换最终直链；`?SignError` 原版也当「验证过期」。
+ *
+ * 与原版的差异（如实标注）：
+ *   - 宿主 `mustard.request` 跟随重定向且拿不到 Location，所以「探测到的跳转地址」直接作为直链返回，
+ *     由下载器继续跟随 302；原版是自己跟随完再返回终址。两者对下载器等价。
+ *   - 原版对 `acw_sc__v2` 的处理只重放同一个 URL 一次；这里维护一个按 host 的 Cookie 罐
+ *     （宿主的 request 不保存 Cookie），把 acw_tc / cdn_sec_tc / acw_sc__v2 一并回放。
+ */
+(async function () {
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  var MAX_FOLDER_PAGES = 500;
+  var DOWN_IP = ['down', 'ip'].join('_') + '=1';
+  var ACW = 'acw_' + 'sc__v2';
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+  function first() {
+    for (var i = 0; i < arguments.length; i++) {
+      var v = arguments[i];
+      if (typeof v === 'string' && v.trim() !== '') return v.trim();
+    }
+    return '';
+  }
+  function sleep(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
+  }
+
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var shareUrl = q.get('url') || '';
+  var fidArg = q.get('fid') || '';
+  // pdir：父目录 fid（宿主契约 ?pdir=<目录fid>）。空 = 根目录；非空时先落到该子目录自己的分享页，再列/取链。
+  var pdirArg = subFolderId(q.get('pdir') || '');
+
+  if (!shareUrl) return fail('BAD_ARGS', '缺少 url（分享链接）');
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+  var normalized = normalizeUrl(shareUrl);
+  var origin = originOf(normalized);
+  if (!origin) return fail('BAD_ARGS', '蓝奏分享链接不合法：' + shareUrl);
+  var host = hostOf(normalized);
+  if (!isLanzouHost(host)) return fail('UNSUPPORTED', '不是蓝奏云域名：' + host);
+  var shareId = shareIdOf(normalized);
+  if (!shareId) return fail('BAD_ARGS', '取不到蓝奏分享 id：' + shareUrl);
+
+  var pwd = passCodeOf(shareUrl, q);
+  var notices = [];
+  var jar = {};
+
+  // 登录态 Cookie（个人盘/风控页需要）；原版由原生登录写库，插件走宿主 webview 登录
+  var sessionCookie = '';
+  try {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    sessionCookie = (s && typeof s.cookie === 'string') ? s.cookie : '';
+  } catch (e) { /* ignore */ }
+  if (sessionCookie) seedJar(host, sessionCookie);
+
+  try {
+    var page = await resolveShare(normalized, origin);
+    // pdir 非空 = 进子目录。蓝奏的子目录本身就是 origin/<子目录id> 的分享页（见 subFolders），
+    // 所以先把它当成一条分享解析出来，后面的「列目录」与「取直链」都停在这一层。
+    var dir = page;
+    if (pdirArg) {
+      if (pdirArg === shareId) {
+        throw { code: 'BAD_ARGS', message: 'pdir 不能等于分享 id 本身（根目录请留空 pdir）' };
+      }
+      if (!page.isFolder) {
+        throw { code: 'BAD_ARGS', message: '这是单个文件分享，没有子目录（pdir 无效）：' + pdirArg };
+      }
+      var dirUrl = subFolderUrl(pdirArg, origin);
+      try {
+        dir = await resolveShare(dirUrl, origin);
+      } catch (e2) {
+        throw { code: (e2 && e2.code) || 'NOT_FOUND', message: 'pdir=' + pdirArg + ' 的子目录打不开（' + dirUrl + '）：' + ((e2 && e2.message) || '') };
+      }
+      if (!dir.isFolder) {
+        throw { code: 'NOT_FOUND', message: 'pdir 指向的不是蓝奏文件夹：' + pdirArg };
+      }
+    }
+
+    if (action === 'list') {
+      if (dir.isFolder) {
+        if (!dir.folderParams) {
+          throw { code: 'UNSUPPORTED', message: '蓝奏文件夹分享的翻页参数缺失（页面里没有 lx/fid/t/k）' };
+        }
+        var files = await listFolder(dir, pwd);
+        done({
+          ok: true,
+          drive: 'lanzou',
+          shareId: shareId,
+          title: dir.title || page.title || '蓝奏云分享',
+          files: files,
+          notice: notices.join('\n')
+        });
+        return;
+      }
+      done({
+        ok: true,
+        drive: 'lanzou',
+        shareId: shareId,
+        title: page.title || '蓝奏云分享',
+        files: [{
+          fid: shareId,
+          name: page.title || shareId,
+          size: page.displaySize || 0,
+          isDir: false
+        }],
+        notice: notices.join('\n')
+      });
+      return;
+    }
+
+    var link = await downloadLink(dir, fidArg, pwd);
+    done({
+      ok: true,
+      drive: 'lanzou',
+      url: link.url,
+      filename: link.filename,
+      size: link.size,
+      headers: link.headers,
+      notice: notices.join('\n')
+    });
+  } catch (e) {
+    if (finished) return;
+    var extra = notices.length ? { notice: notices.join('\n') } : undefined;
+    fail((e && e.code) || 'NOT_FOUND', (e && e.message) || '蓝奏云解析失败', extra);
+  }
+
+  // ------------------------------------------------------------------ 域名 / 链接
+
+  function isLanzouHost(h) {
+    // ★ 域族依据 YunX LanzouConstants.HOST_REGEX（lanzou[a-z]? | lan[zs]o[ux] | lanzn × com/net/org/cn）。
+  //   改动这里必须同步 plugin.json 的 request:* —— 宿主 PluginRuntime 用 allowsHost 硬校验，
+  //   两边漂移就会出现「UI 认得出、宿主直接 BLOCKED」。
+  return /^(?:[a-z0-9-]+\.)*(?:lanzou[a-z]?|lan[zs]o[ux]|lanzn)\.(?:com|net|org|cn)$/i.test(h);
+  }
+
+  function normalizeUrl(url) {
+    var u = String(url).trim();
+    u = u.replace(/^http:\/\//i, 'https://');
+    u = u.replace(/#[\s\S]*$/, '');
+    return u.replace(/\/+$/, '');
+  }
+
+  function hostOf(url) {
+    try { return new URL(url).host; } catch (e) { return ''; }
+  }
+
+  function originOf(url) {
+    try {
+      var u = new URL(url);
+      return u.protocol + '//' + u.host;
+    } catch (e) { return ''; }
+  }
+
+  function shareIdOf(url) {
+    try {
+      var p = new URL(url).pathname.replace(/^\/+|\/+$/g, '');
+      return p.split('/').pop() || '';
+    } catch (e) { return ''; }
+  }
+
+  /** 提取码：宿主传的 ?pwd=，其次链接上的 pwd/pass/passcode/password */
+  function passCodeOf(link, params) {
+    var keys = ['pwd', 'pass', 'passcode', 'password'];
+    for (var i = 0; i < keys.length; i++) {
+      var v = params.get(keys[i]);
+      if (v) return String(v).replace(/[^0-9A-Za-z]/g, '');
+    }
+    try {
+      var u = new URL(String(link).replace(/#[\s\S]*$/, ''));
+      for (var j = 0; j < keys.length; j++) {
+        var w = u.searchParams.get(keys[j]);
+        if (w) return String(w).replace(/[^0-9A-Za-z]/g, '');
+      }
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  function absolutize(base, target) {
+    if (/^https?:\/\//i.test(target)) return target;
+    var u;
+    try { u = new URL(base); } catch (e) { return target; }
+    var root = u.protocol + '//' + u.host;
+    if (target.indexOf('//') === 0) return u.protocol + ':' + target;
+    if (target.charAt(0) === '/') return root + target;
+    if (target.charAt(0) === '?') return root + u.pathname + target;
+    try { return new URL(target, root + '/').toString(); } catch (e) { return root + '/' + target; }
+  }
+
+  // ------------------------------------------------------------------ Cookie 罐
+  // 宿主的 request 不保存 Cookie，这里自己按 host 记账（acw_tc / cdn_sec_tc / acw_sc__v2 都要回放）
+
+  function jarOf(h) {
+    if (!jar[h]) jar[h] = {};
+    return jar[h];
+  }
+
+  function seedJar(h, cookieText) {
+    var bag = jarOf(h);
+    String(cookieText).split(';').forEach(function (part) {
+      var i = part.indexOf('=');
+      if (i <= 0) return;
+      var k = part.slice(0, i).trim();
+      var v = part.slice(i + 1).trim();
+      if (k) bag[k] = v;
+    });
+  }
+
+  function cookieHeader(h) {
+    var bag = jar[h] || {};
+    var parts = [];
+    for (var k in bag) if (bag[k] !== undefined && bag[k] !== '') parts.push(k + '=' + bag[k]);
+    return parts.join('; ');
+  }
+
+  /** 记账 Set-Cookie（宿主把响应头摊平成字符串，这里两种形态都吃） */
+  function absorb(h, headers) {
+    if (!headers) return;
+    var bag = jarOf(h);
+    var raws = [];
+    for (var key in headers) {
+      if (key.toLowerCase() !== 'set-cookie') continue;
+      var v = headers[key];
+      if (typeof v === 'string') raws = raws.concat(v.split('\n'));
+    }
+    raws.forEach(function (line) {
+      var head = String(line).split(';')[0].trim();
+      var i = head.indexOf('=');
+      if (i <= 0) return;
+      bag[head.slice(0, i).trim()] = head.slice(i + 1).trim();
+    });
+  }
+
+  // ------------------------------------------------------------------ 请求
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'NOT_FOUND', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'NOT_FOUND', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(text) {
+    if (text && typeof text === 'object') return text;
+    try { return JSON.parse(text || ''); } catch (e) { return null; }
+  }
+
+  function isHtml(contentType) {
+    return /text\/html/i.test(contentType || '');
+  }
+
+  /** 抓页面（宿主自动跟随重定向）；带 host Cookie + 可选 Referer */
+  async function fetchPage(url, referer) {
+    var h = {
+      'User-Agent': UA,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9'
+    };
+    if (referer) h['Referer'] = referer;
+    if (hostOf(url)) {
+      var c = cookieHeader(hostOf(url));
+      if (c) h['Cookie'] = c;
+    }
+    var res = await rq({ url: url, method: 'GET', headers: h, as: 'text', timeoutSec: 25 });
+    absorb(hostOf(url), res.headers);
+    var body = typeof res.body === 'string' ? res.body : '';
+    if (res.status >= 400 && !body) {
+      throw { code: 'NOT_FOUND', message: '蓝奏页面返回 HTTP ' + res.status };
+    }
+    if (body.length > 2000000) throw { code: 'NOT_FOUND', message: '蓝奏分享页超过 2MB，疑似异常页面' };
+    var challenge = challengeCookie(body);
+    if (challenge) {
+      var ch = hostOf(url) || host;
+      jarOf(ch)[ACW] = challenge;
+      var c2 = cookieHeader(ch);
+      var h2 = { 'User-Agent': UA, 'Accept': 'text/html,*/*' };
+      if (referer) h2['Referer'] = referer;
+      if (c2) h2['Cookie'] = c2;
+      var res2 = await rq({ url: url, method: 'GET', headers: h2, as: 'text', timeoutSec: 25 });
+      absorb(ch, res2.headers);
+      body = typeof res2.body === 'string' ? res2.body : '';
+      if (challengeCookie(body)) {
+        throw { code: 'BLOCKED', message: '蓝奏人机校验（acw_sc__v2）二次仍未通过' };
+      }
+    }
+    if (body.indexOf('\u6587\u4ef6\u5df2\u53d6\u6d88') >= 0 || body.indexOf('\u4e0d\u5b58\u5728') >= 0) {
+      throw { code: 'NOT_FOUND', message: '蓝奏分享已取消或文件不存在' };
+    }
+    if (body.indexOf('\u8bf7\u6c42\u8fc7\u4e8e\u9891\u7e41') >= 0 || body.indexOf('\u7a0d\u540e\u518d\u8bd5') >= 0) {
+      throw { code: 'BLOCKED', message: '蓝奏提示请求过于频繁，请稍后再试' };
+    }
+    return body;
+  }
+
+  // ------------------------------------------------------------------ 页面解析
+
+  /**
+   * 读 `name = 'value'` 形式的 JS 变量。
+   * ★ 必须有左边界（[^\w$]）：蓝奏页里有大量 `xxx_t = 'text/html;…'`、`k = 'file();'` 这类
+   *   同名后缀赋值，不加边界会把 `t` / `k` 读成垃圾值（服务端随即回 zt=4「请刷新」）。
+   */
+  function jsVar(html, name) {
+    var re = new RegExp('(?:^|[^\\w$.])(?:(?:var|let|const)\\s+)?' + name + "\\s*=\\s*['\"]([^'\"]*)['\"]");
+    var m = re.exec(html);
+    return m ? m[1] : null;
+  }
+
+  function jsVarRaw(html, name) {
+    var m = new RegExp('(?:var|let|const)\\s+' + name + '\\s*=\\s*([^;,\\n\\r]+)').exec(html);
+    return m ? m[1].trim().replace(/^['"]|['"]$/g, '') : null;
+  }
+
+  function inputValue(html, name) {
+    var a = new RegExp('<input[^>]*name=["\']' + name + '["\'][^>]*value=["\']([^"\']*)["\']').exec(html);
+    if (a) return a[1];
+    var b = new RegExp('<input[^>]*value=["\']([^"\']*)["\'][^>]*name=["\']' + name + '["\']').exec(html);
+    return b ? b[1] : null;
+  }
+
+  /** 解析页面里 `data : { … }` 形式的 JS 对象（值可以是字符串、数字或同页 var 变量名） */
+  function dataObjects(html) {
+    var out = [];
+    var re = /\bdata\s*:\s*\{([^{}]*)\}/g;
+    var m;
+    while ((m = re.exec(html)) !== null) out.push(jsProperties(m[1], html));
+    return out;
+  }
+
+  function jsProperties(source, page) {
+    var result = {};
+    var re = /(?:['"]([A-Za-z_][\w]*)['"]|([A-Za-z_][\w]*))\s*:\s*('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[A-Za-z_][\w]*|\d+)/g;
+    var m;
+    while ((m = re.exec(source)) !== null) {
+      var key = m[1] || m[2];
+      var raw = m[3];
+      var value;
+      if (raw.charAt(0) === "'" || raw.charAt(0) === '"') value = raw.slice(1, raw.length - 1);
+      else if (/^\d+$/.test(raw)) value = raw;
+      else value = jsVar(page, raw);
+      if (value !== null && value !== undefined) result[key] = value;
+    }
+    return result;
+  }
+
+  function parseDisplaySize(text) {
+    var t = String(text || '').trim();
+    if (!t) return 0;
+    var m = /([\d.]+)\s*([KMGT]?)/i.exec(t);
+    if (!m) return 0;
+    var v = parseFloat(m[1]);
+    if (!isFinite(v)) return 0;
+    var unit = (m[2] || '').toUpperCase();
+    var factor = unit === 'K' ? 1024 : unit === 'M' ? 1024 * 1024 : unit === 'G' ? 1024 * 1024 * 1024 : unit === 'T' ? 1024 * 1024 * 1024 * 1024 : 1;
+    return Math.round(v * factor);
+  }
+
+  function extractTitle(html) {
+    var m = /<title>([^<]*)<\/title>/i.exec(html);
+    if (m) {
+      var clean = m[1].replace(/ - \u84dd\u594f\u4e91/g, '').replace(/\u84dd\u594f\u4e91/g, '').trim();
+      if (clean && clean.indexOf('\u5bc6\u7801') < 0) return clean;
+    }
+    var n = /class=["']n["']>([^<]+)</i.exec(html);
+    if (n) return n[1].trim();
+    var f = /var\s+filename\s*=\s*['"]([^'"]+)['"]/i.exec(html);
+    if (f) return f[1];
+    return '';
+  }
+
+  /** 页面若是 acw_sc__v2 校验页，返回应设置的 Cookie 值 */
+  function challengeCookie(source) {
+    var m = /\barg1\s*=\s*'([0-9A-Fa-f]{40})'/.exec(source || '');
+    if (!m) return null;
+    return acwScV2(m[1]);
+  }
+
+  /**
+   * 计算 acw_sc__v2：40 位十六进制按固定位置重排后，与掩码逐字节异或。
+   * 与 YunX LanzouApi.acwScV2 完全一致（纯字符串运算，不执行页面脚本）。
+   */
+  function acwScV2(arg1) {
+    var pos = [15, 35, 29, 24, 33, 16, 1, 38, 10, 9, 19, 31, 40, 27, 22, 23, 25, 13, 6, 11,
+      39, 18, 20, 8, 14, 21, 32, 26, 2, 30, 7, 4, 17, 5, 3, 28, 34, 37, 12, 36];
+    var mask = '3000176000856006061501533003690027800375';
+    var q = [];
+    for (var i = 0; i < pos.length; i++) q.push('');
+    for (var x = 0; x < arg1.length; x++) {
+      for (var z = 0; z < pos.length; z++) if (pos[z] === x + 1) q[z] = arg1.charAt(x);
+    }
+    var u = q.join('');
+    var out = '';
+    var k = 0;
+    while (k + 2 <= u.length && k + 2 <= mask.length) {
+      var a = parseInt(u.substring(k, k + 2), 16);
+      var b = parseInt(mask.substring(k, k + 2), 16);
+      out += ('0' + (a ^ b).toString(16)).slice(-2);
+      k += 2;
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ 分享解析
+
+  async function resolveShare(url, origin) {
+    var html = await fetchPage(url, origin + '/');
+    var title = extractTitle(html);
+    var needsPwd = html.indexOf('\u8bf7\u8f93\u5165\u5bc6\u7801') >= 0 ||
+      html.indexOf('id="pwbox"') >= 0 || html.indexOf("id='pwbox'") >= 0 ||
+      html.indexOf('input_password') >= 0 || html.indexOf('\u5bc6\u7801\u4e0d\u6b63\u786e') >= 0 ||
+      html.indexOf('function down_p(') >= 0;
+    var isFolder = html.indexOf('filemoreajax') >= 0 || html.indexOf('class="filemore"') >= 0 ||
+      html.indexOf('file_more') >= 0;
+    var iframeUrl = null;
+    var ifm = /<iframe[^>]+src=["']([^"']+)["']/i.exec(html);
+    if (ifm) iframeUrl = absolutize(origin, ifm[1]);
+    var fileId = ajaxFileId(html);
+    var folderParams = null;
+    if (isFolder) {
+      // ★ 文件夹页的 t/k 在 `data:{'lx':2,'fid':…,'t':ibllkt,'k':_hjxmm}` 里，值是**变量名**：
+      //   先解析 data 对象（jsProperties 会把变量引用解析成同页 var 的值），再退回裸 var。
+      var obj = null;
+      var objs = dataObjects(html);
+      for (var oi = 0; oi < objs.length; oi++) {
+        if (objs[oi].lx && objs[oi].t && objs[oi].k) obj = objs[oi];
+      }
+      var lx = (obj && obj.lx) || jsVar(html, 'lx');
+      var fid = (obj && obj.fid) || jsVar(html, 'fid') || shareIdOf(url);
+      var t = (obj && obj.t) || jsVar(html, 'ibllkt') || jsVar(html, 't');
+      var k = (obj && obj.k) || jsVar(html, '_hjxmm') || jsVar(html, 'k');
+      if (lx && t && k) folderParams = { lx: String(lx), fid: String(fid), t: String(t), k: String(k) };
+    }
+    var displaySize = 0;
+    var msize = /(?:\u6587\u4ef6\u5927\u5c0f|\u5927\u5c0f)\s*[:\uff1a]\s*([\d.]+)\s*([KMGT]?)(?:i?B)?/i.exec(html);
+    if (msize) displaySize = parseDisplaySize(msize[1] + ' ' + msize[2]);
+    return {
+      url: url,
+      origin: origin,
+      title: title,
+      isFolder: isFolder,
+      needsPwd: needsPwd,
+      iframeUrl: iframeUrl,
+      fileId: fileId,
+      folderParams: folderParams,
+      displaySize: displaySize,
+      html: html
+    };
+  }
+
+  /** 下载文件 id：ajaxm/ajaxfile/ajaxfiles?file=N，再退 input[name=file]，最后裸 file=N */
+  function ajaxFileId(html) {
+    var m = /(?:ajaxm|ajaxfile|ajaxfiles)\.php\?file=(\d+)/i.exec(html);
+    if (m) return m[1];
+    m = /name=["']file["']\s+value=["'](\d+)["']/i.exec(html);
+    if (m) return m[1];
+    m = /\bvar\s+fid\s*=\s*(\d+)/.exec(html);
+    if (m) return m[1];
+    m = /file=(\d+)/.exec(html);
+    return m ? m[1] : null;
+  }
+
+  function formBody(fields) {
+    return fields.map(function (p) {
+      return encodeURIComponent(p[0]) + '=' + encodeURIComponent(p[1] == null ? '' : p[1]);
+    }).join('&');
+  }
+
+  async function formPost(url, fields, referer, origin, timeoutSec) {
+    var h = {
+      'User-Agent': UA,
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'Accept': 'application/json, text/javascript, */*; q=0.01',
+      'X-Requested-With': 'XMLHttpRequest',
+      'Origin': origin || originOf(url)
+    };
+    if (referer) h['Referer'] = referer;
+    var c = cookieHeader(hostOf(url));
+    if (c) h['Cookie'] = c;
+    var res = await rq({
+      url: url,
+      method: 'POST',
+      headers: h,
+      body: formBody(fields),
+      as: 'text',
+      timeoutSec: timeoutSec || 25
+    });
+    absorb(hostOf(url), res.headers);
+    var json = parseJson(res.body);
+    if (!json) throw { code: 'BLOCKED', message: '蓝奏接口返回非 JSON（HTTP ' + res.status + '），可能被风控' };
+    return json;
+  }
+
+  /**
+   * 文件夹分页（list 与 direct 共用）：返回 [{fid, name, size, fidToken}]。
+   * zt 语义与原版一致：1 有数据 / 2 结束 / 3 提取码错误 / 4 需刷新或太频繁。
+   * ★ zt=4 的 info 是「请刷新，重试0」——那是**落地页参数过期**，光退避重试永远不会好，
+   *   所以第一次 zt=4 先重新抓一次落地页刷新 t/k，再退避重试。
+   */
+  async function folderEntries(page, pwd) {
+    var all = [];
+    var seen = {};
+    var pg = 1;
+    var retries = 0;
+    var refreshed = false;
+    while (pg <= MAX_FOLDER_PAGES) {
+      if (pg > 1 || retries > 0) await sleep(retries > 0 ? 600 * retries : 250);
+      var params = page.folderParams;
+      var body;
+      try {
+        body = await formPost(page.origin + '/filemoreajax.php', [
+          ['lx', params.lx],
+          ['fid', params.fid],
+          ['t', params.t],
+          ['k', params.k],
+          ['pwd', pwd || ''],
+          ['pg', String(pg)]
+        ], page.url, page.origin);
+      } catch (e) {
+        retries++;
+        if (retries > 2) throw { code: 'BLOCKED', message: '蓝奏文件夹翻页失败：' + ((e && e.message) || '') };
+        continue;
+      }
+      var zt = Number(body.zt || 0);
+      if (zt === 4) {
+        // ★ 实测（2026-12）：这一版蓝奏的**越界页**不回 zt=2，而是回 zt=4「请刷新，重试0」。
+        //   所以「已经有内容 + 不是第一页」的 zt=4 直接当列表结束，不能按错误处理，
+        //   否则任何文件夹到翻页时都会假报「太频繁」。
+        if (pg > 1 && all.length) break;
+        retries++;
+        if (retries > 2) {
+          throw {
+            code: 'BLOCKED',
+            message: '蓝奏文件夹列表 zt=4：' + (first(body.info) || '请刷新') + '（已刷新落地页并重试 2 次）'
+          };
+        }
+        if (!refreshed) {
+          refreshed = true;
+          try {
+            var fresh = await resolveShare(page.url, page.origin);
+            if (fresh.folderParams) page.folderParams = fresh.folderParams;
+          } catch (e2) { /* 刷新失败就按退避重试 */ }
+        }
+        continue;
+      }
+      retries = 0;
+      if (zt === 2) break;
+      if (zt === 3) throw { code: 'BAD_ARGS', message: '蓝奏提取码错误（zt=3）：该链接需要密码，请用 ?pwd= 传入' };
+      if (zt !== 1) throw { code: 'NOT_FOUND', message: '蓝奏文件夹列表解析失败：zt=' + zt + ' ' + first(body.info) };
+      var arr = Array.isArray(body.text) ? body.text : null;
+      if (!arr || !arr.length) break;
+      var added = 0;
+      for (var i = 0; i < arr.length; i++) {
+        var it = arr[i] || {};
+        var ref = String(it.id || '');
+        if (!ref) continue;
+        var id = ref.split('?')[0];
+        if (!id || seen[id]) continue;
+        seen[id] = 1;
+        all.push({
+          fid: id,
+          name: first(it.name_all, it.name) || id,
+          size: parseDisplaySize(it.size),
+          isDir: false,
+          fidToken: ref.indexOf('?') >= 0 ? page.origin + '/' + ref : ''
+        });
+        added++;
+      }
+      if (!added) throw { code: 'NOT_FOUND', message: '蓝奏文件夹翻页重复：本页没有新条目' };
+      pg++;
+    }
+    return all;
+  }
+
+  /**
+   * 列表 = 子目录 + 本层文件。
+   * 子目录（isDir=true）的 fid 就是该子目录的 id，宿主把它当 pdir 再调 list 即进入下一层；
+   * 文件 fid 与根目录完全同义（蓝奏每个文件都有自己的 origin/<id> 落地页），同层 direct 能直接用。
+   */
+  async function listFolder(page, pwd) {
+    var out = subFolders(page);
+    var entries = await folderEntries(page, pwd);
+    entries.forEach(function (f) {
+      out.push({ fid: f.fid, name: f.name, size: f.size, isDir: false });
+    });
+    return out;
+  }
+
+  // ------------------------------------------------------------------ 子目录（pdir）
+
+  /** pdir → 子目录分享页地址：接受裸 id、/id 或完整地址；相对路径按分享 origin 补全 */
+  function subFolderUrl(raw, shareOrigin) {
+    var s = String(raw || '').trim();
+    if (s.indexOf('://') > 0) return s;
+    if (s.indexOf('//') === 0) return (shareOrigin.indexOf('http:') === 0 ? 'http:' : 'https:') + s;
+    var cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+    while (s.charAt(0) === '/') s = s.slice(1);
+    while (s.length && s.charAt(s.length - 1) === '/') s = s.slice(0, s.length - 1);
+    return shareOrigin + '/' + s;
+  }
+
+  /** 从 pdir / 子目录链接里取子目录 id（末段路径） */
+  function subFolderId(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    var path = s;
+    if (s.indexOf('://') > 0) {
+      try { path = new URL(s).pathname; } catch (e) { path = s; }
+    }
+    var cut = path.search(/[?#]/);
+    if (cut >= 0) path = path.slice(0, cut);
+    while (path.charAt(0) === '/') path = path.slice(1);
+    while (path.length && path.charAt(path.length - 1) === '/') path = path.slice(0, path.length - 1);
+    var seg = path.split('/');
+    return seg[seg.length - 1] || '';
+  }
+
+  /**
+   * 分享页里的子文件夹。蓝奏只有 VIP 用户分享的文件夹能递归包含子文件夹，服务器直接渲染成
+   *   <div class="mbxfolder"><a href="/b0xxxx">…<div class="filename">名字<div class="filesize">描述</div>
+   * 旧模板的类名是 folderlink。这里按「标记 → 最近的一个 <a href> → filename 文本」宽松取，
+   * 结构对不上就跳过：宁可少一个目录条目，也不要抛错把整页判失败。
+   */
+  function subFolders(page) {
+    var html = page.html || '';
+    var out = [];
+    var seen = {};
+    var marker = /(?:mbxfolder|folderlink)/gi;
+    var m;
+    while ((m = marker.exec(html)) !== null) {
+      var win = html.slice(m.index, m.index + 800);
+      var end = win.toLowerCase().indexOf('</a>');
+      var seg = end > 0 ? win.slice(0, end) : win.slice(0, 300);
+      var href = /href=["']([^"']+)["']/i.exec(seg);
+      if (!href) continue;
+      var abs = absolutize(page.origin + '/', href[1]);
+      var id = subFolderId(abs);
+      if (!id || seen[id]) continue;
+      seen[id] = 1;
+      out.push({ fid: id, name: subFolderName(seg) || id, size: 0, isDir: true });
+    }
+    return out;
+  }
+
+  function subFolderName(seg) {
+    var i = seg.search(/class=["']?filename["']?/i);
+    if (i >= 0) {
+      var gt = seg.indexOf('>', i);
+      if (gt >= 0) {
+        var text = seg.slice(gt + 1);
+        var stop = text.search(/<(?:div|span|a)\b/i);
+        return stripTags(stop >= 0 ? text.slice(0, stop) : text.slice(0, 200));
+      }
+    }
+    var a = /<a[^>]*>([\s\S]*?)<\/a>/i.exec(seg);
+    return a ? stripTags(a[1]) : '';
+  }
+
+  function stripTags(s) {
+    return String(s || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  /** direct：定位成员页 → 找下载参数 → 取跳转地址 → 探测（人机校验 / 验证并下载） */
+  async function downloadLink(page, fid, pwd) {
+    var origin = page.origin;
+    var referer = page.url;
+    var html = page.html;
+    var memberUrl = '';
+
+    if (page.isFolder) {
+      // 文件夹分享：成员页里没有下载参数，必须二次落地成员自己的地址
+      if (fid === shareIdOf(page.url)) {
+        throw { code: 'BAD_ARGS', message: '蓝奏文件夹分享请传成员文件 id（list 返回的 fid）' };
+      }
+      var dirs = subFolders(page);
+      for (var d = 0; d < dirs.length; d++) {
+        if (dirs[d].fid === fid) {
+          throw { code: 'BAD_ARGS', message: '这是文件夹，不是文件：' + dirs[d].name + '（用 ?pdir=' + fid + ' 列它的内容）' };
+        }
+      }
+      var files = await folderEntries(page, pwd);
+      var target = null;
+      for (var i = 0; i < files.length; i++) if (files[i].fid === fid) { target = files[i]; break; }
+      if (!target) throw { code: 'NOT_FOUND', message: '当前目录（pdir=' + (pdirArg || '根目录') + '）里找不到 fid=' + fid };
+      memberUrl = target.fidToken || (origin + '/' + target.fid);
+      referer = memberUrl;
+      html = await fetchPage(memberUrl, page.url);
+    }
+
+    // 同源 iframe 下载页
+    var ifm = /<iframe[^>]+src=["']([^"']+)["']/i.exec(html);
+    if (ifm) {
+      var src = absolutize(origin, ifm[1]);
+      var ifHost = hostOf(src);
+      if (ifHost && ifHost.toLowerCase() === hostOf(referer).toLowerCase()) {
+        html = await fetchPage(src, referer);
+        referer = src;
+      } else if (ifHost) {
+        throw { code: 'UNSUPPORTED', message: '蓝奏下载页 iframe 指向了其它域名：' + ifHost };
+      }
+    }
+
+    var fileId = ajaxFileId(html) || page.fileId;
+    if (!fileId) throw { code: 'NOT_FOUND', message: '蓝奏页面里找不到下载文件 id（页面结构可能已变）' };
+
+    // 是否走「带密码」分支要看页面本身要不要提取码，不能只看用户填没填
+    var passwordRequired = page.needsPwd || html.indexOf('function down_p(') >= 0;
+    if (passwordRequired && !pwd) {
+      throw { code: 'BAD_ARGS', message: '该蓝奏分享需要提取码：请在链接后加 ?pwd=XXXX，或让宿主把提取码一起传进来' };
+    }
+    var withPwd = passwordRequired && !!pwd;
+
+    var ajaxUrl = resolveAjaxUrl(html, origin, fileId, withPwd);
+    var downData = null;
+    var objs = dataObjects(html);
+    for (var j = objs.length - 1; j >= 0; j--) {
+      if (objs[j].action === 'downprocess' && objs[j].sign) { downData = objs[j]; break; }
+    }
+    var sign = (downData && downData.sign) || jsVar(html, 'wp_sign') || jsVar(html, 'sign') || inputValue(html, 'sign');
+    if (!sign) throw { code: 'NOT_FOUND', message: '蓝奏页面缺少下载参数 sign（页面结构可能已变）' };
+
+    var fields = [['action', 'downprocess'], ['sign', sign]];
+    if (withPwd) {
+      fields.push(['p', pwd]);
+      fields.push(['kd', '1']);
+    } else {
+      var ajaxData = jsVar(html, 'ajaxdata') || (downData && downData.signs) || '';
+      var key = (downData && downData.websignkey) || ajaxData || jsVar(html, 'websignkey') || inputValue(html, 'websignkey') || '';
+      if (!key) throw { code: 'NOT_FOUND', message: '蓝奏页面缺少下载参数 websignkey（页面结构可能已变）' };
+      if (ajaxData) fields.push(['signs', ajaxData]);
+      fields.push(['websignkey', key]);
+      fields.push(['websign', (downData && downData.websign) || jsVar(html, 'websign') || '']);
+      fields.push(['kd', '1']);
+      fields.push(['ves', '1']);
+    }
+
+    var ajaxJson = await formPost(ajaxUrl, fields, referer, origin);
+    validateAjax(ajaxJson);
+    var dom = String(ajaxJson.dom || '');
+    var rel = String(ajaxJson.url || '');
+    if (!dom || !rel || rel.charAt(0) === '/' || rel.indexOf('://') >= 0) {
+      throw { code: 'NOT_FOUND', message: '蓝奏下载应答异常（dom/url 非法）：' + JSON.stringify(ajaxJson).slice(0, 160) };
+    }
+    var domUrl = new URL(dom);
+    var jump = domUrl.protocol + '//' + domUrl.host + '/file/' + rel;
+    var finalUrl = await probe(jump, origin);
+    return {
+      url: finalUrl,
+      filename: first(ajaxJson.inf, page.title),
+      size: 0,
+      headers: {
+        'User-Agent': UA,
+        'Referer': origin + '/',
+        'Cookie': DOWN_IP
+      }
+    };
+  }
+
+  /**
+   * 下载接口 URL 的优先级（与原版一致）：脚本里 `url : '…/ajax(m|file|files).php?file=N'`
+   * → domain1/domain2 → 页面里的绝对地址 → 最后才回退同源（带密码 ajaxfile / 不带 ajaxm）。
+   */
+  function resolveAjaxUrl(html, origin, fileId, withPwd) {
+    var re = /['"]?url['"]?\s*:\s*['"]((?:\.\/)?[^'"]*ajax(?:m|file|files)\.php\?file=\d+[^'"]*)['"]/;
+    var m = re.exec(html);
+    var candidate = m && m[1] ? absolutize(origin, m[1]) : '';
+    if (!candidate) {
+      var d1 = jsVar(html, 'domain1');
+      if (d1 && d1.indexOf('/ajax') >= 0) candidate = d1;
+    }
+    if (!candidate) {
+      var d2 = jsVar(html, 'domain2');
+      if (d2 && d2.indexOf('/ajax') >= 0) candidate = d2;
+    }
+    if (!candidate) {
+      var abs = /https?:\/\/[^'"\s]+\/(?:ajaxm|ajaxfile|ajaxfiles)\.php\?file=\d+/.exec(html);
+      if (abs) candidate = abs[0];
+    }
+    if (candidate) return candidate;
+    return withPwd ? origin + '/ajaxfile.php?file=' + fileId : origin + '/ajaxm.php?file=' + fileId;
+  }
+
+  function validateAjax(json) {
+    if (Number(json.zt) === 1) return;
+    var inf = String(json.inf || '');
+    if (inf.indexOf('\u5bc6\u7801') >= 0 || inf.indexOf('\u63d0\u53d6\u7801') >= 0) {
+      throw { code: 'BAD_ARGS', message: '蓝奏提取码错误：' + inf };
+    }
+    if (inf.indexOf('\u4e0d\u5b58\u5728') >= 0 || inf.indexOf('\u53d6\u6d88') >= 0 ||
+      inf.indexOf('\u8fc7\u671f') >= 0 || inf.indexOf('\u5220\u9664') >= 0) {
+      throw { code: 'NOT_FOUND', message: '蓝奏分享已取消/过期：' + inf };
+    }
+    if (inf.indexOf('\u9891\u7e41') >= 0 || inf.indexOf('\u6b21\u6570') >= 0 || inf.indexOf('\u7a0d\u540e') >= 0) {
+      throw { code: 'BLOCKED', message: '蓝奏请求太频繁：' + inf };
+    }
+    throw { code: 'NOT_FOUND', message: '蓝奏下载参数无效：' + (inf || 'zt=' + json.zt) };
+  }
+
+  /**
+   * 探测跳转地址：下载节点可能先给 acw_sc__v2 校验页，再给「验证并下载」确认页。
+   * 返回可直接下载的地址（本环境拿不到 302 的 Location，返回的是会继续 302 的入口地址）。
+   */
+  async function probe(jump, shareOrigin) {
+    var nodeHost = hostOf(jump);
+    // 下载节点域名是服务端动态给的（developer4.lanrar.com / developer2oss.lanzouc.com …）。
+    // permissions 只按已知族白名单，落在名单外的节点就把跳转地址原样交出去（下载器会继续跟 302），
+    // 不因为探测不了就把整个解析判失败。
+    var r;
+    try {
+      r = await head(jump, shareOrigin);
+    } catch (e) {
+      notices.push('蓝奏下载节点探测被跳过（' + ((e && e.message) || '请求失败') + '），已直接返回跳转地址');
+      return jump;
+    }
+    if (r.ok && !isHtml(r.contentType)) return jump;
+
+    var body;
+    try {
+      body = await getText(jump, shareOrigin);
+    } catch (e2) {
+      notices.push('蓝奏下载节点读取失败（' + ((e2 && e2.message) || '') + '），已直接返回跳转地址');
+      return jump;
+    }
+    for (var round = 1; round <= 4; round++) {
+      var challenge = challengeCookie(body);
+      if (challenge) {
+        jarOf(nodeHost)[ACW] = challenge;
+        body = await getText(jump, shareOrigin);
+        continue;
+      }
+      if (body.indexOf('\u9a8c\u8bc1\u5e76\u4e0b\u8f7d') >= 0) {
+        var verified = await submitVerify(jump, body, shareOrigin);
+        if (verified) return verified;
+        throw {
+          code: 'BLOCKED',
+          message: '\u84dd\u594f\u4e0b\u8f7d\u8282\u70b9\u8981\u6c42\u4eba\u5de5\u9a8c\u8bc1\uff08\u9a8c\u8bc1\u5e76\u4e0b\u8f7d\u9875\uff09\uff0c' +
+            'ajax.php \u672a\u6362\u5230\u76f4\u94fe\uff1b\u539f\u7248\u5728\u8fd9\u91cc\u4e5f\u53ea\u80fd\u62a5\u300c\u9a8c\u8bc1\u5df2\u8fc7\u671f\uff08?SignError\uff09\u300d\u3002' +
+            '\u8bf7\u5728\u6d4f\u89c8\u5668\u91cc\u6253\u5f00\u8be5\u84dd\u594f\u94fe\u63a5\u624b\u52a8\u4e0b\u8f7d\uff0c\u6216\u7a0d\u540e\u91cd\u8bd5'
+        };
+      }
+      if (body.indexOf('arg1') < 0 && body.length < 4000) {
+        // 既不是校验页也不是确认页：把它当异常页处理
+        throw { code: 'BLOCKED', message: '蓝奏下载节点返回了无法识别的页面（' + body.length + ' 字节）' };
+      }
+      break;
+    }
+    throw { code: 'BLOCKED', message: '蓝奏下载节点人机校验未通过（acw_sc__v2）' };
+  }
+
+  async function head(url, shareOrigin) {
+    var h = { 'User-Agent': UA, 'Referer': shareOrigin + '/', 'Accept': '*/*' };
+    var c = cookieHeader(hostOf(url));
+    if (c) h['Cookie'] = c;
+    var res = await rq({ url: url, method: 'HEAD', headers: h, as: 'text', timeoutSec: 20 });
+    absorb(hostOf(url), res.headers);
+    var ct = '';
+    for (var k in res.headers || {}) if (k.toLowerCase() === 'content-type') ct = res.headers[k];
+    return { ok: res.status >= 200 && res.status < 400, status: res.status, contentType: ct };
+  }
+
+  async function getText(url, shareOrigin) {
+    var h = { 'User-Agent': UA, 'Referer': shareOrigin + '/', 'Accept': '*/*' };
+    var c = cookieHeader(hostOf(url));
+    if (c) h['Cookie'] = c;
+    var res = await rq({ url: url, method: 'GET', headers: h, as: 'text', timeoutSec: 25 });
+    absorb(hostOf(url), res.headers);
+    return typeof res.body === 'string' ? res.body : '';
+  }
+
+  /** 提交「验证并下载」：{file, el:2, sign} → 换最终直链 */
+  async function submitVerify(nodeUrl, html, shareOrigin) {
+    var nodeBase = originOf(nodeUrl);
+    var seg = '';
+    var objs = [];
+    var re = /\bdata\s*:\s*\{([^{}]*)\}/g;
+    var m;
+    while ((m = re.exec(html)) !== null) objs.push(m[1]);
+    for (var i = 0; i < objs.length; i++) {
+      if (objs[i].indexOf('file') >= 0) { seg = objs[i]; break; }
+    }
+    var file = '';
+    var sign = '';
+    if (seg) {
+      var fm = /['"]?file['"]?\s*:\s*['"]([^'"]+)['"]/.exec(seg);
+      if (fm) file = fm[1];
+      var sm = /['"]?sign['"]?\s*:\s*['"]([^'"]+)['"]/.exec(seg);
+      if (sm) sign = sm[1];
+    }
+    if (!file) {
+      var iv = /name=["']file["'][^>]*value=["']([^"']+)["']/.exec(html);
+      if (iv) file = iv[1];
+    }
+    if (!sign) {
+      var iv2 = /name=["']sign["'][^>]*value=["']([^"']+)["']/.exec(html);
+      if (iv2) sign = iv2[1];
+    }
+    if (!file || !sign) return null;
+    await sleep(2000);
+    var json;
+    try {
+      json = await formPost(nodeBase + '/ajax.php', [
+        ['file', file], ['el', '2'], ['sign', sign]
+      ], nodeUrl, nodeBase);
+    } catch (e) {
+      return null;
+    }
+    var url = String(json.url || '');
+    if (Number(json.zt) !== 1 || !url) {
+      if (url === '?SignError') {
+        throw { code: 'BLOCKED', message: '蓝奏验证已过期（?SignError），请重新解析' };
+      }
+      throw { code: 'BLOCKED', message: '蓝奏验证未通过：' + (url || 'zt=' + json.zt) };
+    }
+    return absolutize(nodeBase + '/', url);
+  }
+
+  // 与 YunX 行为对齐：``''`` 分支里 el 固定 2（页面第 2 个按钮「系统发现您的网络异常」）
+})();
+</script>

@@ -1,0 +1,544 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>123 云盘插件</title>
+<script>
+/**
+ * 宿主 facade 垫片：宿主只挂了 `window.mustardNative.*`（JSON 字符串进、JSON 字符串出），
+ * 插件规范写的是对象入 / 对象出。这里做转换，同步返回因而 `await` 也成立；宿主自己注入过就整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 123 云盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>[&pwd=提取码][&pdir=父目录id]   → { ok, drive:'pan123', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<FileId>                → { ok, url, headers }
+ *
+ * 对齐 YunX（Pan123Api.kt / Pan123Constants.kt / Pan123DeviceId.kt / Pan123LoginSupport.kt）：
+ *   1) 列目录 GET  yun.123pan.cn/b/api/share/get?limit=100&next=0&orderBy=file_name&orderDirection=asc
+ *                 &shareKey=<ShareKey>&ParentFileId=<id>&Page=<n>[&SharePwd=<提取码>]
+ *      —— **匿名**，UA 必须是 `Dart/3.12 (dart:io)`；无提取码时**不能**带空的 SharePwd（会 400 "请输入Next"）。
+ *      —— 响应 data.InfoList[]（Type==1 是目录）、data.Next（"-1"=没有下一页）、data.Expired。
+ *      —— 翻页靠 Page 递增（next 参数恒为 "0"），Next=="" 表示还有下一页。
+ *   2) 取直链 POST www.123865.com/b/api/share/download/info（需登录 Bearer + 签名）
+ *      body: { ShareKey, FileID, S3KeyFlag, Size, Etag } → data.DownloadURL
+ *      —— DownloadURL 是 download-v2 包装地址，params 里 base64 出真实 CDN 地址（兼容整段 base64 的老形态）。
+ *   3) 签名（Pan123Api.makeSign）：
+ *      auth-key = crc32_hex( (UTC "YYYYMMDDHHmm" of ts+57600) 逐数字查表 )
+ *      auth-value = "<ts>-<random>-<crc32_hex(ts|random|path|web|3|auth-key)>"，签名内部固定 OS=web / VER=3。
+ *   4) 设备标识 loginuuid（32 位十六进制）：123 拿它当设备指纹（登录也用）。
+ *      原版生成一次即持久化；插件侧 setting() 只读，因此优先用设置里的 login_uuid，
+ *      否则把本机信息做 md5 得到稳定值（同一台设备每次一致，换机才变）。
+ */
+(function () {
+  // ---------------------------------------------------------------- 常量（对齐 Pan123Constants.kt）
+  var API_BASE = 'https://yun.123pan.cn';
+  var DOWNLOAD_BASE = 'https://www.123865.com';
+  var SHARE_GET_URL = API_BASE + '/b/api/share/get';
+  var SHARE_DOWNLOAD_INFO_URL = DOWNLOAD_BASE + '/b/api/share/download/info';
+  var SIGN_PATH_SHARE_GET = '/b/api/share/get';
+  var SIGN_PATH_DOWNLOAD = '/b/api/share/download/info';
+
+  var WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36';
+  var DART_UA = 'Dart/3.12 (dart:io)';
+  var PLATFORM_WEB = 'web';
+  var PLATFORM_ANDROID = 'android';
+  var APP_VERSION_WEB = '3';
+  var APP_VERSION_ANDROID = '39';
+  var DOWNLOAD_REFERER = 'https://yun.123pan.cn/';
+  var SIGN_TABLE = 'adefghlmyijnopkqrstubcvwsz';
+  var SIGN_OFFSET_SECONDS = 57600;
+  var PAGE_LIMIT = 100;
+  var MAX_PAGES = 50;
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    if (payload && payload.ok) note('完成');
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+  function note(text) {
+    try {
+      if (typeof document === 'undefined') return;
+      var el = document.getElementById('status');
+      if (!el) {
+        el = document.createElement('p');
+        el.id = 'status';
+        el.style.cssText = "font:14px/1.5 -apple-system,'PingFang SC',sans-serif;color:#666;padding:12px";
+        (document.body || document.documentElement).appendChild(el);
+      }
+      el.textContent = text;
+    } catch (e) { /* 无 UI 环境（测试）时忽略 */ }
+  }
+
+  // 上面的 var 初始化必须先于主流程执行，所以主流程包在 main() 里、脚本末尾调用（首次 await 前就已就绪）
+  async function main() {
+    var q = new URLSearchParams(location.search);
+    var action = q.get('action') || 'list';
+    var shareText = (q.get('url') || '').trim();
+    var fidArg = q.get('fid') || '';
+    var pdirArg = q.get('pdir') || q.get('pdirFid') || '0';
+
+    if (!shareText) return fail('BAD_ARGS', '缺少 url（分享链接）');
+    if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+    if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+    var shareKey = shareKeyOf(shareText);
+    if (!shareKey) return fail('BAD_ARGS', '不是 123 云盘分享链接，取不到 /s/<ShareKey>：' + shareText);
+    var pwd = pwdOf(shareText, q);
+
+    try {
+      note('正在读取分享…');
+      if (action === 'list') {
+        var all = await listAll(shareKey, pwd, '0');
+        note('已列出 ' + all.length + ' 项');
+        return done({
+          ok: true,
+          drive: 'pan123',
+          shareId: shareKey,
+          title: titleOf(all, shareKey),
+          files: all.map(function (f) { return { fid: f.fid, name: f.name, size: f.size, isDir: f.isDir }; })
+        });
+      }
+
+      // ---- direct ----
+      var session = await getSession();
+      var token = tokenOf(session);
+      if (!token) {
+        return fail('NEED_LOGIN', '123 云盘取直链需要登录（Bearer authorToken）：请先在宿主里登录 123 云盘账号，登录脚本会把 localStorage.authorToken 写进账号 token');
+      }
+      var parent = pdirArg || '0';
+      var target = await findFile(shareKey, pwd, parent, fidArg);
+      if (!target && parent !== '0') target = await findFile(shareKey, pwd, '0', fidArg);
+      if (!target) return fail('NOT_FOUND', '分享里找不到 fid=' + fidArg + '（子目录请带 ?pdir=<父目录 FileId>）');
+      if (target.isDir) return fail('BAD_ARGS', '这是文件夹，不是文件：' + target.name);
+
+      note('正在取直链…');
+      var link = await downloadInfo(shareKey, target, token);
+      done({
+        ok: true,
+        drive: 'pan123',
+        url: link.url,
+        filename: target.name,
+        size: target.size,
+        headers: { 'User-Agent': WEB_UA, 'Referer': DOWNLOAD_REFERER }
+      });
+    } catch (e) {
+      if (finished) return;
+      var code = (e && e.code) || 'BLOCKED';
+      fail(code, (e && e.message) || '123 云盘解析失败');
+    }
+  }
+
+  // ---------------------------------------------------------------- 链接识别（对齐 ShareLinkParser.kt）
+
+  /** ShareKey 形态：含一个中划线、两端字母数字，如 2785Vv-T4Ded */
+  function shareKeyOf(text) {
+    var s = String(text);
+    var m = s.match(/123(?:865|pan)\.(?:com|cn)\/s\/([\w-]+)/i);
+    if (m) return m[1];
+    m = s.match(/share\.123pan\.cn\/123pan\/([\w-]+)/i);
+    if (m) return m[1];
+    m = s.match(/api\/srr\?sk=([\w-]+)/i);
+    if (m) return m[1];
+    return '';
+  }
+
+  /** 提取码：?pwd= / ?passcode= / ?password= 优先，其次文案「提取码：xxxx」 */
+  function pwdOf(text, params) {
+    var v = (params.get('pwd') || params.get('passcode') || params.get('password') || '').trim();
+    if (v) return v;
+    try {
+      var u = new URL(String(text).match(/https?:\/\/\S+/)[0]);
+      v = u.searchParams.get('pwd') || u.searchParams.get('passcode') || u.searchParams.get('password') || '';
+      if (v) return v;
+    } catch (e) { /* 非链接，继续 */ }
+    var m = String(text).match(/(?:提取码|访问码|密码)\s*[：:]\s*([\w]{4,8})/);
+    return m ? m[1] : '';
+  }
+
+  // ---------------------------------------------------------------- 签名（对齐 Pan123Api.makeSign）
+
+  var CRC_TABLE = (function () {
+    var t = new Array(256);
+    for (var n = 0; n < 256; n++) {
+      var c = n;
+      for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      t[n] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32Hex(str) {
+    var bytes = utf8Bytes(str);
+    var c = 0xffffffff;
+    for (var i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+    return ((c ^ 0xffffffff) >>> 0).toString(16);
+  }
+
+  function pad2(n) { return n < 10 ? '0' + n : String(n); }
+
+  /** @returns {{key:string, value:string}} */
+  function makeSign(path, ts) {
+    var d = new Date((ts + SIGN_OFFSET_SECONDS) * 1000);
+    var minute = String(d.getUTCFullYear()) + pad2(d.getUTCMonth() + 1) + pad2(d.getUTCDate()) +
+      pad2(d.getUTCHours()) + pad2(d.getUTCMinutes());
+    var substituted = '';
+    for (var i = 0; i < minute.length; i++) substituted += SIGN_TABLE.charAt(Number(minute.charAt(i)));
+    var authKey = crc32Hex(substituted);
+    var random = Math.floor(Math.random() * 10000000);
+    var data = ts + '|' + random + '|' + path + '|' + PLATFORM_WEB + '|' + APP_VERSION_WEB + '|' + authKey;
+    return { key: authKey, value: ts + '-' + random + '-' + crc32Hex(data) };
+  }
+
+  // ---------------------------------------------------------------- 接口
+
+  /** 列一页分享目录（匿名，无需 token/签名） */
+  async function listPage(shareKey, pwd, parentId, page) {
+    var url = SHARE_GET_URL +
+      '?limit=' + PAGE_LIMIT +
+      '&next=0' +
+      '&orderBy=file_name' +
+      '&orderDirection=asc' +
+      '&shareKey=' + encodeURIComponent(shareKey) +
+      '&ParentFileId=' + encodeURIComponent(parentId || '0') +
+      '&Page=' + page;
+    if (pwd) url += '&SharePwd=' + encodeURIComponent(pwd);
+
+    var res = await rq({
+      url: url,
+      method: 'GET',
+      headers: { 'User-Agent': DART_UA, 'Accept': 'application/json, text/plain, */*' },
+      as: 'text',
+      timeoutSec: 20
+    });
+    var json = parseJson(res, '分享列表');
+    if (json.code !== undefined && Number(json.code) !== 0) throw apiError(json, res.status);
+    var data = json.data || {};
+    if (data.Expired === true) throw { code: 'NOT_FOUND', message: '123 分享已过期或已被取消' };
+
+    var list = [];
+    var arr = data.InfoList || [];
+    for (var i = 0; i < arr.length; i++) {
+      var it = arr[i] || {};
+      if (!it.FileId) continue;
+      list.push({
+        fid: String(it.FileId),
+        name: it.FileName || '',
+        size: Number(it.Size || 0),
+        isDir: Number(it.Type || 0) === 1,
+        s3KeyFlag: it['S3KeyFlag'] || '',
+        etag: it.Etag || ''
+      });
+    }
+    return { files: list, next: data.Next === undefined ? '-1' : String(data.Next), raw: data };
+  }
+
+  async function listAll(shareKey, pwd, parentId) {
+    var all = [];
+    for (var page = 1; page <= MAX_PAGES; page++) {
+      var r = await listPage(shareKey, pwd, parentId, page);
+      all = all.concat(r.files);
+      // 原版 Pan123Api.kt:232 只按 Next=="-1" 判末页（空串 "" / 数字游标都算「还有下一页」）：
+      // 一页不足 100 条不代表没下一页，所以这里不能再拿 files.length < PAGE_LIMIT 提前停。
+      if (r.next === '-1' || !r.files.length) break;
+    }
+    return all;
+  }
+
+  async function findFile(shareKey, pwd, parentId, fileId) {
+    var all = await listAll(shareKey, pwd, parentId);
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].fid === fileId) return all[i];
+    }
+    return null;
+  }
+
+  /** 分享直链：POST /b/api/share/download/info（登录 + 签名，platform 用 android/39） */
+  async function downloadInfo(shareKey, file, token) {
+    var ts = Math.floor(Date.now() / 1000);
+    var sign = makeSign(SIGN_PATH_DOWNLOAD, ts);
+    var body = JSON.stringify({
+      ShareKey: shareKey,
+      FileID: file.fid,
+      S3KeyFlag: file.s3KeyFlag || '',
+      Size: file.size,
+      Etag: file.etag || ''
+    });
+    var res = await rq({
+      url: SHARE_DOWNLOAD_INFO_URL,
+      method: 'POST',
+      headers: {
+        'platform': PLATFORM_ANDROID,
+        'app-version': APP_VERSION_ANDROID,
+        'authorization': 'Bearer ' + token,
+        'loginuuid': await loginUuid(),
+        'auth-key': sign.key,
+        'auth-value': sign.value,
+        'Content-Type': 'application/json;charset=UTF-8',
+        'Accept': 'application/json, text/plain, */*',
+        'User-Agent': WEB_UA
+      },
+      body: body,
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res, '取直链接口');
+    if (json.code !== undefined && Number(json.code) !== 0) throw apiError(json, res.status);
+    var data = json.data || {};
+    var downloadUrl = data.DownloadURL || '';
+    if (!downloadUrl) throw { code: 'BLOCKED', message: '123 云盘没有返回 DownloadURL（分享失效或风控）' };
+
+    var real = decodeDownloadUrl(downloadUrl) || downloadUrl;
+    // download-v2 里的 auto_redirect=0 会让 CDN 先回一小段 JSON 跳转页：
+    // 插件侧不跟跳转（宿主 request 会整包读 body，遇上真文件等于把文件拉一遍），改成 1 让下载内核自己跟 302。
+    real = real.replace(/auto_redirect=0/g, 'auto_redirect=1');
+    return { url: real, size: Number(data.Size || file.size || 0) };
+  }
+
+  /** DownloadURL → 真实 CDN 地址（兼容整段 base64 / download-v2?params=<base64>） */
+  function decodeDownloadUrl(downloadUrl) {
+    var s = String(downloadUrl).trim();
+    if (s.indexOf('://') < 0) {
+      try {
+        var plain = utf8Decode(b64decode(s));
+        if (/^https?:\/\//i.test(plain)) return plain;
+      } catch (e) { /* 继续 */ }
+      return null;
+    }
+    var idx = s.indexOf('params=');
+    if (idx < 0) return null;
+    var params = s.substring(idx + 'params='.length).split('&')[0];
+    try {
+      var normalized = params.replace(/-/g, '+').replace(/_/g, '/');
+      return utf8Decode(b64decode(normalized));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------- 登录态 / 设备标识
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  /** 登录 token：session.token / access_token / authorToken …（宿主把账号 extra 展开到顶层） */
+  function tokenOf(session) {
+    if (!session) return '';
+    var keys = ['token', 'access_token', 'accessToken', 'authorToken', 'author_token'];
+    for (var i = 0; i < keys.length; i++) {
+      var v = session[keys[i]];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    var extra = session.extra;
+    if (typeof extra === 'string' && extra) {
+      try {
+        var o = JSON.parse(extra);
+        for (var j = 0; j < keys.length; j++) {
+          if (o && typeof o[keys[j]] === 'string' && o[keys[j]].trim()) return o[keys[j]].trim();
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+    return '';
+  }
+
+  /** 设备标识 loginuuid（32 位十六进制，风控用）：设置优先，否则按本机信息派生稳定值 */
+  async function loginUuid() {
+    var saved = '';
+    try { saved = String(mustard.setting('login_uuid') || '').trim(); } catch (e) { saved = ''; }
+    if (/^[0-9a-fA-F]{32}$/.test(saved)) return saved.toLowerCase();
+    var dev = {};
+    try {
+      var r = mustard.device({ fields: ['androidId', 'brand', 'model', 'osVersion'] });
+      if (r && typeof r.then === 'function') r = await r;
+      dev = r && typeof r === 'object' ? r : {};
+    } catch (e) { dev = {}; }
+    return md5hex('pan123|' + (dev.androidId || '') + '|' + (dev.brand || '') + '|' +
+      (dev.model || '') + '|' + (dev.osVersion || ''));
+  }
+
+  // ---------------------------------------------------------------- 工具
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'BLOCKED', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'BLOCKED', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(res, what) {
+    var text = typeof res.body === 'string' ? res.body : JSON.stringify(res.body || {});
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      throw { code: 'BLOCKED', message: what + '返回非 JSON（HTTP ' + res.status + '）：' + String(text).slice(0, 120) };
+    }
+  }
+
+  /** 123 错误码 → 统一错误码（登录失效 / 提取码 / 分享失效） */
+  function apiError(json, status) {
+    var code = json ? Number(json.code) : -1;
+    var msg = (json && (json.message || json.msg)) || ('HTTP ' + status);
+    if (code === 401 || code === 403 || /登录|token|未授权|unauthor/i.test(msg)) {
+      return { code: 'NEED_LOGIN', message: '123 云盘登录态失效：' + msg };
+    }
+    if (/提取码|密码|passwd|密码错误/i.test(msg)) {
+      return { code: 'BLOCKED', message: '123 分享需要提取码或提取码不对：' + msg };
+    }
+    if (/失效|过期|取消|不存在|delete/i.test(msg)) {
+      return { code: 'NOT_FOUND', message: '123 分享打不开：' + msg };
+    }
+    return { code: 'BLOCKED', message: '123 云盘接口失败（code ' + code + '）：' + msg };
+  }
+
+  function titleOf(files, shareKey) {
+    for (var i = 0; i < files.length; i++) if (files[i].name) return files[i].name;
+    return shareKey;
+  }
+
+  function utf8Bytes(s) {
+    if (typeof TextEncoder !== 'undefined') return Array.from(new TextEncoder().encode(String(s)));
+    var out = [], i, c;
+    for (i = 0; i < s.length; i++) {
+      c = s.charCodeAt(i);
+      if (c < 0x80) out.push(c);
+      else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 0x3f));
+      else out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 0x3f), 0x80 | (c & 0x3f));
+    }
+    return out;
+  }
+
+  function utf8Decode(bytes) {
+    if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+    var s = '', i = 0;
+    while (i < bytes.length) {
+      var b = bytes[i++];
+      if (b < 0x80) s += String.fromCharCode(b);
+      else if (b >= 0xc0 && b < 0xe0) s += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i++] & 0x3f));
+      else if (b >= 0xe0 && b < 0xf0) s += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f));
+      else s += '\ufffd';
+    }
+    return s;
+  }
+
+  var B64C = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+  function b64decode(str) {
+    var clean = String(str).replace(/[^\w+/=]/g, '');
+    var out = [], buf = 0, bits = 0, i, idx, ch;
+    for (i = 0; i < clean.length; i++) {
+      ch = clean.charAt(i);
+      if (ch === '=') break;
+      idx = B64C.indexOf(ch);
+      if (idx < 0) continue;
+      buf = (buf << 6) | idx;
+      bits += 6;
+      if (bits >= 8) { bits -= 8; out.push((buf >> bits) & 0xff); }
+    }
+    return out;
+  }
+
+  /** MD5（只用于派生稳定的 loginuuid，不安全哈希即可） */
+  function md5hex(input) {
+    var bytes = utf8Bytes(input);
+    var bitLen = bytes.length * 8;
+    var padded = bytes.slice(0);
+    padded.push(0x80);
+    while (padded.length % 64 !== 56) padded.push(0);
+    for (var i = 0; i < 4; i++) padded.push((bitLen >>> (8 * i)) & 0xff);
+    for (i = 4; i < 8; i++) padded.push(0);
+
+    var a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    var S = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+      5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+      4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+      6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+    var K = [];
+    for (i = 0; i < 64; i++) K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 4294967296) >>> 0;
+
+    for (var off = 0; off < padded.length; off += 64) {
+      var M = [];
+      for (i = 0; i < 16; i++) {
+        M[i] = (padded[off + 4 * i] | (padded[off + 4 * i + 1] << 8) |
+          (padded[off + 4 * i + 2] << 16) | (padded[off + 4 * i + 3] << 24)) >>> 0;
+      }
+      var A = a0, B = b0, C = c0, D = d0;
+      for (i = 0; i < 64; i++) {
+        var F, g;
+        if (i < 16) { F = (B & C) | (~B & D); g = i; }
+        else if (i < 32) { F = (D & B) | (~D & C); g = (5 * i + 1) % 16; }
+        else if (i < 48) { F = B ^ C ^ D; g = (3 * i + 5) % 16; }
+        else { F = C ^ (B | ~D); g = (7 * i) % 16; }
+        F = (F + A + K[i] + M[g]) >>> 0;
+        A = D; D = C; C = B;
+        B = (B + ((F << S[i]) | (F >>> (32 - S[i])))) >>> 0;
+      }
+      a0 = (a0 + A) >>> 0; b0 = (b0 + B) >>> 0; c0 = (c0 + C) >>> 0; d0 = (d0 + D) >>> 0;
+    }
+    var hex = '';
+    var words = [a0, b0, c0, d0];
+    for (var w = 0; w < 4; w++) {
+      for (var j = 0; j < 4; j++) {
+        var b2 = (words[w] >>> (8 * j)) & 0xff;
+        hex += (b2 < 16 ? '0' : '') + b2.toString(16);
+      }
+    }
+    return hex;
+  }
+
+  main();
+})();
+</script>
+<body>
+  <p id="status" style="font:14px/1.5 -apple-system,'PingFang SC',sans-serif;color:#666;padding:12px">正在解析…</p>
+</body>

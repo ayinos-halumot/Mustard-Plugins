@@ -1,0 +1,24 @@
+{
+  "id": "twitter",
+  "name": "X（推特）",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "X（Twitter）帖子媒体：syndication 公开接口取图（?name=orig 原图）与视频（最高码率 mp4 / m3u8）；受保护与敏感内容需要登录 Cookie",
+  "author": "Mustard",
+  "match": [
+    "^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/[^\\s/]+/status(?:es)?/\\d+",
+    "^https?://(?:www\\.|mobile\\.)?(?:x|twitter)\\.com/i/(?:web/)?status/\\d+"
+  ],
+  "permissions": [
+    "request:*.twitter.com",
+    "request:*.twimg.com",
+    "request:*.x.com",
+    "request:*.fxtwitter.com",
+    "session",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "timeoutSec": 45
+}

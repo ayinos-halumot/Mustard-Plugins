@@ -1,0 +1,27 @@
+{
+  "id": "kuaishou",
+  "name": "快手",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "快手：短链/分享码/长链统一先落到移动作品页（v.m.chenzhongtech.com/fw/photo/），抠 window.INIT_STATE 里第一个带 photo 的条目；视频取 mainMvUrls 单文件 mp4，图集按 cdnList+路由拼原图；iOS UA + v.kuaishou.com Referer 与原版一致",
+  "author": "Mustard",
+  "match": [
+    "^https?://v\\.kuaishou\\.com/[A-Za-z\\d._?%&+\\-=/#]+",
+    "^https?://(www\\.)?kuaishou\\.com/(short-video|fw/photo|fw/long-video)/[A-Za-z\\d]+",
+    "^https?://(www\\.)?kuaishou\\.com/f/[A-Za-z\\d]+",
+    "^https?://(v\\.m\\.)?chenzhongtech\\.com/fw/(photo|long-video)/[A-Za-z\\d]+"
+  ],
+  "permissions": [
+    "request:*.kuaishou.com",
+    "request:*.chenzhongtech.com",
+    "request:*.kwimgs.com",
+    "request:*.yximgs.com",
+    "request:*.kwaidc.com",
+    "session",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+  "timeoutSec": 40
+}

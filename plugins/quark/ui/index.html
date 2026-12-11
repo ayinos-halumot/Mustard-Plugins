@@ -55,8 +55,12 @@
 <script>
 /**
  * 夸克网盘（type=drive）—— 契约：
- *   ?action=list&url=<分享链接>                → { ok, drive:'quark', shareId, title, files:[{fid,name,size,isDir}] }
- *   ?action=direct&url=<分享链接>&fid=<文件id>  → { ok, url, headers }
+ *   ?action=list&url=<分享链接>&pwd=<可选>&pdir=<目录fid>   → { ok, drive:'quark', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<文件id>&pdir=<可选,该文件所在目录fid>  → { ok, url, headers }
+ *
+ * pdir 语义（宿主契约）：list 列「该层」的内容，pdir 为空/缺省时列根目录；目录条目同样返回 fid，
+ * 宿主把这个 fid 当 pdir 再调 list 就能逐层进入。夸克分享详情接口的 pdir_fid 对分享内任意层都生效，
+ * 每层返回的 fid 就是该层可用的 fid（同层 direct 直接用它，配合同层的 share_fid_token）。
  *
  * 接口（与 YunX QuarkApi.kt 对齐，端点见 QuarkConstants.kt）：
  *   1) POST https://drive-pc.quark.cn/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc
@@ -96,7 +100,8 @@
   var action = q.get('action') || 'list';
   var share = q.get('url') || '';
   var fidArg = q.get('fid') || '';
-  var pdirArg = q.get('pdir') || '0';
+  // pdir：宿主契约里的「父目录 fid」（?pdir=<目录fid>）。空串 = 根目录，shareDetail 内部仍按 '0' 传给接口。
+  var pdirArg = q.get('pdir') || '';
 
   if (!share) return fail('BAD_ARGS', '缺少 url（分享链接）');
   var shareId = shareIdOf(share);
@@ -111,7 +116,7 @@
 
     if (action === 'list') {
       var token = await shareToken(shareId, passcode, cookie);
-      var all = await shareDetailAll(shareId, token.stoken, cookie, '0');
+      var all = await shareDetailAll(shareId, token.stoken, cookie, pdirArg);
       done({
         ok: true,
         drive: 'quark',
@@ -129,14 +134,15 @@
       return fail('NEED_LOGIN', '夸克未登录或 Cookie 缺 __pus/__puus：请先在宿主里登录夸克账号');
     }
     var token2 = await shareToken(shareId, passcode, cookie);
-    var detail = await shareDetail(shareId, token2.stoken, cookie, pdirArg, 1, 100);
+    // 与 list 停留在同一层：把该 pdir 的分页全部翻完再找 fid（只查第一页的话，超过 100 个文件的目录会误报找不到）
+    var detail = await shareDetailAll(shareId, token2.stoken, cookie, pdirArg);
     var target = null;
     for (var i = 0; i < detail.files.length; i++) {
       if (detail.files[i].fid === fidArg) { target = detail.files[i]; break; }
     }
     if (!target) {
-      // 文件在子目录里时列表页不含它，用 fid 直查一次（share_fid_token 由详情接口给出）
-      return fail('NO_LINK', '分享里找不到 fid=' + fidArg + '（目录需要先用 ?pdir=<父目录fid> 定位）');
+      // 文件在别的目录里时，这里只在本层找；宿主应把 list 出来的同层目录 fid 作为 pdir 再调一次
+      return fail('NO_LINK', '当前目录（pdir=' + (pdirArg || '根目录') + '）里找不到 fid=' + fidArg + '；子目录里的文件请带 ?pdir=<该目录fid> 再调');
     }
     if (target.isDir) return fail('NO_LINK', '这是文件夹，不是文件：' + target.name);
 
@@ -229,6 +235,10 @@
     }
     if (code === 41004 || code === 41010 || /提取码|密码|passcode/i.test(String(msg))) {
       return { code: 'NO_LINK', message: '夸克分享需要提取码或提取码不对：' + msg };
+    }
+    // 41038 / 41005：pdir_fid（或 fid）指向的目录/文件不在这个分享里 —— 实测 `pdir_fid=不存在` 回 41038「文件没有被分享」
+    if (code === 41038 || code === 41005 || /没有被分享/.test(String(msg))) {
+      return { code: 'NO_LINK', message: '夸克目录/文件不存在或未被分享（pdir 或 fid 不对）：' + msg };
     }
     return { code: 'NO_LINK', message: String(msg) };
   }

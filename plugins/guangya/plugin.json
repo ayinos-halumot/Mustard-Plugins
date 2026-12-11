@@ -1,0 +1,32 @@
+{
+  "id": "guangya",
+  "name": "光鸭云盘",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "drive",
+  "description": "光鸭云盘：分享链接匿名列文件（share_access_token + share_page_files_list），分享取直链（get_share_download_url）；分享者关闭免登录下载（业务码 207）时需登录态转存，插件报 NEED_LOGIN",
+  "match": [
+    "^https?://(?:[0-9a-z-]+\\.)*guangyapan\\.com/s/"
+  ],
+  "permissions": [
+    "request",
+    "request:*.guangyapan.com",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "login": {
+    "url": "https://www.guangyapan.com/",
+    "domains": [
+      "guangyapan.com"
+    ],
+    "cookieDomains": [
+      "guangyapan.com"
+    ],
+    "fresh": false,
+    "ua": "desktop"
+  },
+  "timeoutSec": 40
+}

@@ -1,0 +1,616 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Instagram</title></head>
+<body>
+<script>
+/**
+ * Instagram 媒体插件（Mustard 插件规范 spec 1.0）
+ *
+ * 对照 YunX 原版 data/network/video/InstagramParser.kt，数据源换成等价的「页面 HTML + embed JSON」：
+ *  ① embed 页（/{p|reel|tv}/{code}/embed/captioned/）里的 contextJSON → gql_data.shortcode_media：
+ *     结构化拿到单帖 / 多图轮播（edge_sidecar_to_children）每一项的图片候选、是否视频、文案、作者、时间。
+ *     原版用无头 WebView 只是为了逐张点「下一步」收集轮播图，结构化数据一次就能拿全，语义一致。
+ *  ② 主站页 HTML：og:title / og:description / og:image，以及 `"video_versions":[...]`（原版
+ *     COLLECT_JS 的 progressive() 读的也是这段）与 `video_dash_manifest`（音频轨兜底）。
+ *  ③ 视频口径与原版一致：优先 video_versions 的单文件渐进式 mp4（自带音轨），
+ *     拿不到才退 DASH 分轨（视频 + 音频，宿主 DashMuxer 合轨）。
+ *  ④ 图片还原成原图参数：去掉 stp 里的裁切与尺寸，只留 stp=dst-jpg_e35_tt6（原版 normalizeIgImage）。
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层 ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return N.session(); } catch (e) { return ''; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  /* ───────────────────────────── 小工具 ───────────────────────────── */
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+  function msgOf(e) { return String((e && e.message) || e); }
+  function pick(o) {
+    if (!o) return null;
+    if (typeof o === 'object') return o;
+    try { return JSON.parse(o); } catch (e) { return null; }
+  }
+  function isObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message) { finish({ ok: false, error: { code: code, message: message } }); }
+
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  var cookie = '';
+  try { cookie = String((pick(mustard.session()) || {}).cookie || ''); } catch (e) { cookie = ''; }
+
+  /**
+   * 页面请求头。★ Instagram 对「不像浏览器」的请求只回一个没有内容的空壳（实测：缺 sec-ch-ua /
+   * Sec-Fetch-* 时是 623KB 空壳、带齐时才是 937KB 的真实页面），所以这里把浏览器指纹补齐。
+   */
+  function pageHeaders(dest) {
+    var h = {
+      'User-Agent': UA,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'sec-ch-ua': '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+      'sec-ch-ua-mobile': '?0',
+      'sec-ch-ua-platform': '"Windows"',
+      'Sec-Fetch-Dest': dest,
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-User': '?1',
+      'Upgrade-Insecure-Requests': '1',
+      'Referer': 'https://www.instagram.com/'
+    };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  function mediaHeaders() {
+    var h = { 'User-Agent': UA, 'Referer': 'https://www.instagram.com/' };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  function secure(u) {
+    if (!u) return '';
+    if (u.indexOf('//') === 0) return 'https:' + u;
+    if (u.indexOf('http://') === 0) return 'https://' + u.slice(7);
+    return u;
+  }
+
+  /* ─────────────────── HTML / JSON 里的取值工具 ─────────────────── */
+
+  /** JSON 字符串值反转义（`https:\/\/x` → `https://x`、`\u0026` → `&`） */
+  function unescapeStr(s) {
+    if (!s) return '';
+    try { return JSON.parse('"' + s + '"'); } catch (e) {
+      return s.replace(/\\\//g, '/').replace(/\\u0026/g, '&').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+    }
+  }
+
+  /** 从一段 JSON 文本里取字符串字段（值可能是被转义过的） */
+  function strField(text, name) {
+    if (!text) return '';
+    var re = new RegExp('"' + name + '":\\s*"((?:[^"\\\\]|\\\\[\\s\\S])*)"');
+    var m = re.exec(text);
+    return m ? unescapeStr(m[1]) : '';
+  }
+
+  /** 取某个字段的全部字符串值（同名字段可能在一个页面里出现多次） */
+  function strFields(text, name) {
+    var out = [];
+    if (!text) return out;
+    var re = new RegExp('"' + name + '":\\s*"((?:[^"\\\\]|\\\\[\\s\\S])*)"', 'g');
+    var m;
+    while ((m = re.exec(text))) out.push(unescapeStr(m[1]));
+    return out;
+  }
+
+  function numField(text, name) {
+    if (!text) return 0;
+    var re = new RegExp('"' + name + '":\\s*(\\d+)');
+    var m = re.exec(text);
+    return m ? Number(m[1]) : 0;
+  }
+
+  /** 从 openIdx 处的 [ 或 { 开始，切出配平的整段（跳过字符串里的括号） */
+  function sliceBalanced(text, openIdx) {
+    var open = text[openIdx];
+    var close = open === '[' ? ']' : '}';
+    var depth = 0, inStr = false;
+    for (var k = openIdx; k < text.length; k++) {
+      var c = text[k];
+      if (inStr) {
+        if (c === '\\') { k++; continue; }
+        if (c === '"') inStr = false;
+        continue;
+      }
+      if (c === '"') { inStr = true; continue; }
+      if (c === open) depth++;
+      else if (c === close) { depth--; if (depth === 0) return text.slice(openIdx, k + 1); }
+    }
+    return text.slice(openIdx);
+  }
+
+  /** 页面上所有 `"key":[...]` / `"key":{...}` 的整段文本 */
+  function blocks(text, key) {
+    var out = [], from = 0, pat = '"' + key + '":', idx;
+    if (!text) return out;
+    while ((idx = text.indexOf(pat, from)) >= 0) {
+      var j = idx + pat.length;
+      while (j < text.length && /\s/.test(text[j])) j++;
+      if (text[j] === '[' || text[j] === '{') out.push(sliceBalanced(text, j));
+      from = j + 1;
+    }
+    return out;
+  }
+
+  /** 数组文本 → 每个顶层元素的文本 */
+  function topElements(arrText) {
+    var out = [], i = arrText.indexOf('[');
+    if (i < 0) return out;
+    var from = i + 1;
+    while (from < arrText.length) {
+      var k = from;
+      while (k < arrText.length && arrText[k] !== '{' && arrText[k] !== ']') k++;
+      if (k >= arrText.length || arrText[k] === ']') break;
+      var obj = sliceBalanced(arrText, k);
+      out.push(obj);
+      from = k + obj.length;
+    }
+    return out;
+  }
+
+  function decodeEntities(s) {
+    return String(s || '')
+      .replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&#x27;/gi, "'")
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+      .replace(/&#x([0-9a-f]+);/gi, function (m, h) { return String.fromCharCode(parseInt(h, 16)); })
+      .replace(/&#(\d+);/g, function (m, d) { return String.fromCharCode(Number(d)); });
+  }
+
+  function metaContent(html, prop) {
+    var p = String(prop).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    var re = new RegExp('<meta[^>]+(?:property|name)="' + p + '"[^>]*content="([^"]*)"', 'i');
+    var m = re.exec(html);
+    if (!m) {
+      var re2 = new RegExp('<meta[^>]+content="([^"]*)"[^>]*(?:property|name)="' + p + '"', 'i');
+      var m2 = re2.exec(html);
+      return m2 ? decodeEntities(m2[1]) : '';
+    }
+    return decodeEntities(m[1]);
+  }
+
+  /* ─────────────────── Instagram 专用解析 ─────────────────── */
+
+  /** 图片还原成原图参数：去掉 stp（裁切 c…a / 尺寸 sWxH），只留 e35；签名参数原样保留 */
+  function normalizeImage(url) {
+    var u = secure(url);
+    if (!u || u.indexOf('http') !== 0) return '';
+    var q = u.indexOf('?');
+    if (q < 0) return u;
+    var base = u.slice(0, q);
+    var kept = u.slice(q + 1).split('&').filter(function (p) { return p && p.indexOf('stp=') !== 0; });
+    return base + '?' + ['stp=dst-jpg_e35_tt6'].concat(kept).join('&');
+  }
+
+  /** 一组图片候选里挑宽度最大的那个（原版按 naturalWidth 取大图） */
+  function bestCandidate(candidatesText) {
+    var els = topElements(candidatesText || '');
+    var best = '', bestW = -1;
+    for (var i = 0; i < els.length; i++) {
+      var u = strField(els[i], 'url');
+      var w = numField(els[i], 'width');
+      if (!u) continue;
+      if (w > bestW) { bestW = w; best = u; }
+    }
+    return normalizeImage(best);
+  }
+
+  /** DASH 清单里按 contentType 取音轨 / 视频轨的 BaseURL */
+  function parseDash(xml) {
+    var out = { audio: '', video: '' };
+    if (!xml) return out;
+    var parts = String(xml).split('<AdaptationSet').slice(1);
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i].split('</AdaptationSet>')[0];
+      var ct = /contentType="([a-z]+)"/i.exec(seg);
+      var base = /<BaseURL>([^<]+)<\/BaseURL>/i.exec(seg);
+      if (!ct || !base) continue;
+      var u = decodeEntities(secure(base[1]));
+      if (ct[1].toLowerCase() === 'audio' && !out.audio) out.audio = u;
+      if (ct[1].toLowerCase() === 'video' && !out.video) out.video = u;
+    }
+    return out;
+  }
+
+  /**
+   * embed 页里的 contextJSON → shortcode_media。
+   * 该字段是多层转义的 JSON 字符串，逐层 JSON.parse 直到拿到对象（实测一层即可，留四层容错）。
+   */
+  function parseEmbed(html) {
+    if (!html) return null;
+    var i = html.indexOf('contextJSON');
+    if (i < 0) return null;
+    var m = /contextJSON\\?":\\?"((?:[^"\\]|\\[\s\S])*)/.exec(html.slice(Math.max(0, i - 4)));
+    if (!m) return null;
+    var v = m[1];
+    for (var k = 0; k < 4; k++) {
+      try { v = JSON.parse('"' + v + '"'); } catch (e) { return null; }
+      try {
+        var o = JSON.parse(v);
+        if (isObject(o) && isObject(o.gql_data) && isObject(o.gql_data.shortcode_media)) return o.gql_data.shortcode_media;
+        if (isObject(o) && isObject(o.shortcode_media)) return o.shortcode_media;
+      } catch (e) { /* 继续下钻 */ }
+    }
+    return null;
+  }
+
+  function nodeImage(node) {
+    var cands = (node && node.image_versions2 && node.image_versions2.candidates) || [];
+    var best = '', bestW = -1;
+    for (var i = 0; i < cands.length; i++) {
+      var c = cands[i] || {};
+      if (!c.url) continue;
+      var w = Number(c.width || 0);
+      if (w > bestW) { bestW = w; best = c.url; }
+    }
+    if (!best) best = node.display_url || node.display_uri || '';
+    return normalizeImage(best);
+  }
+
+  /** 视频轨：跳过音频轨（原版 `mp4s.firstOrNull { !isAudioTrack(it) }` 的同口径） */
+  function nodeVideo(node) {
+    var vv = (node && node.video_versions) || [];
+    for (var i = 0; i < vv.length; i++) {
+      var cand = vv[i] || {};
+      var u = secure(cand.url);
+      if (u && u.indexOf('http') === 0 && !isAudioTrack(u, cand.type)) return u;
+    }
+    var vu = secure(node && node.video_url);
+    return (vu && vu.indexOf('http') === 0 && !isAudioTrack(vu, 0)) ? vu : '';
+  }
+
+  /**
+   * 音频轨判定（照原版 InstagramParser.isAudioTrack）：URL 含 `/m78/`、`heaac_audio`、
+   * `dash_ln_heaac`。原版只按 URL 判；这里额外看 `type`（IG 的音频侧 type 是 104），
+   * 免得 URL 形态变化时又把音频当成视频主轨。
+   */
+  function isAudioTrack(url, type) {
+    var u = String(url || '');
+    if (u.indexOf('/m78/') >= 0 || u.indexOf('heaac_audio') >= 0 || u.indexOf('dash_ln_heaac') >= 0) return true;
+    return Number(type) === 104;
+  }
+
+  /* ─────────────────── 元数据（纯函数，照原版语义） ─────────────────── */
+
+  /** og:title 形如 `Instagram 用户 张三 : "文案…"` 或 `San Diego Zoo on Instagram: "…"` → 文案 */
+  function captionOf(ogTitle) {
+    var t = String(ogTitle || '');
+    var after = t.indexOf('"');
+    if (after >= 0) {
+      var end = t.lastIndexOf('"');
+      if (end > after) return t.slice(after + 1, end).trim();
+      return t.slice(after + 1).trim();
+    }
+    var idx = t.indexOf(':');
+    return idx >= 0 ? t.slice(idx + 1).trim().replace(/^"|"$/g, '') : t.trim();
+  }
+
+  /** 作者昵称：中文 `Instagram 用户 张三 : …` / 英文 `张三 on Instagram: …` */
+  function authorOf(ogTitle) {
+    var t = String(ogTitle || '');
+    var cut = t.indexOf('"');
+    var before = (cut > 0 ? t.slice(0, cut) : t).trim();
+    var colon = before.lastIndexOf(':');
+    if (colon > 0) before = before.slice(0, colon).trim();
+    var zh = before.replace(/^Instagram\s*用户\s*/i, '');
+    if (zh !== before) return zh.trim();
+    var en = before.replace(/^Instagram\s*user\s*/i, '');
+    if (en !== before) return en.trim();
+    return before.replace(/\s*on Instagram\s*$/i, '').trim();
+  }
+
+  /** 用户名：`… - <username>，<日期>` 或英文 `… - <username> on <Month D, YYYY>` */
+  function authorIdOf(ogDesc) {
+    var t = String(ogDesc || '');
+    var m = /-\s*([A-Za-z0-9._]+?)\s*[,，]/.exec(t);
+    if (m) return m[1];
+    m = /-\s*([A-Za-z0-9._]+?)\s+on\s+[A-Z]/.exec(t);
+    return m ? m[1] : '';
+  }
+
+  function timestampOf(ogDesc) {
+    var t = String(ogDesc || '');
+    var m = /([A-Z][a-z]{2,8} \d{1,2}, \d{4})/.exec(t);
+    if (m) {
+      var en = Date.parse(m[1]);
+      if (!isNaN(en)) return Math.floor(en / 1000);
+    }
+    m = /(\d{4})年(\d{1,2})月(\d{1,2})日/.exec(t);
+    if (m) {
+      var zh = Date.parse(m[1] + '-' + m[2] + '-' + m[3] + 'T00:00:00Z');
+      if (!isNaN(zh)) return Math.floor(zh / 1000);
+    }
+    return 0;
+  }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url');
+  if (!target) { fail('UNSUPPORTED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  // ① 规整链接：丢掉 img_index / igshid / utm_* 这类跟踪参数，法定形态 /{p|reel|tv}/{code}/
+  var m = /instagram\.com\/(?:[A-Za-z]{2}(?:-[A-Za-z]{2,4})?\/)?(p|reel|reels|tv)\/([\w-]+)/i.exec(target)
+    || /instagr\.am\/(p|reel|tv)\/([\w-]+)/i.exec(target);
+  if (!m) {
+    fail('UNSUPPORTED', '识别不出帖子 shortcode（支持 /p/<code>、/reel/<code>、/reels/<code>、/tv/<code>、instagr.am/<p|reel|tv>/<code>）');
+    return;
+  }
+  var kind = m[1].toLowerCase();
+  if (kind === 'reels') kind = 'reel';
+  var code = m[2];
+  var canonical = 'https://www.instagram.com/' + kind + '/' + code + '/';
+
+  async function fetchPage(url, dest) {
+    try {
+      var r = await mustard.request({ url: url, headers: pageHeaders(dest), as: 'text', timeoutSec: 25 });
+      return { status: Number(r && r.status) || 0, html: String((r && r.body) || '') };
+    } catch (e) {
+      return { status: 0, html: '', error: msgOf(e) };
+    }
+  }
+
+  async function main() {
+    // ② embed 页：结构化数据，只含本帖（不会混进推荐流的图）
+    var embed = await fetchPage(canonical + 'embed/captioned/', 'iframe');
+    var sm = parseEmbed(embed.html);
+
+    // ③ 主站页：og 元数据 + video_versions / video_dash_manifest
+    var page = await fetchPage(canonical, 'document');
+    var html = page.html || '';
+
+    var ogTitle = metaContent(html, 'og:title');
+    var ogDesc = metaContent(html, 'og:description');
+    var ogImage = normalizeImage(metaContent(html, 'og:image'));
+
+    // 主站页里的视频（按出现顺序，用于补 embed 里缺视频地址的项）。
+    // ★ 照原版 InstagramParser.isAudioTrack：DASH 音频轨的 URL 带 `/m78/`、`heaac_audio` 或
+    //   `dash_ln_heaac`。音频轨**绝不能进视频候选**——否则视频槽位会被音频顶掉，产出「有声无画」
+    //   的假视频。被排除的音频只进 pageAudios，用来给同名槽位的视频轨挂 audioUrl。
+    var pageVideos = [];
+    var pageAudios = [];
+    var vblocks = blocks(html, 'video_versions');
+    for (var i = 0; i < vblocks.length; i++) {
+      var els = topElements(vblocks[i]);
+      for (var e = 0; e < els.length; e++) {
+        var vu = secure(strField(els[e], 'url'));
+        if (!vu || vu.indexOf('http') !== 0) continue;
+        if (isAudioTrack(vu, numField(els[e], 'type'))) {
+          if (pageAudios.indexOf(vu) < 0) pageAudios.push(vu);
+          continue;
+        }
+        if (pageVideos.indexOf(vu) < 0) pageVideos.push(vu);
+      }
+    }
+    // 主站页里的 DASH 清单 → 音轨（原版把 m78 音频轨交给宿主合轨，这里是同一件事）
+    var dashes = strFields(html, 'video_dash_manifest');
+    for (var d = 0; d < dashes.length; d++) {
+      var parsed = parseDash(dashes[d]);
+      if (parsed.audio && pageAudios.indexOf(parsed.audio) < 0) pageAudios.push(parsed.audio);
+    }
+
+    // ④ 组装条目：embed 的结构化节点优先（保持轮播顺序）
+    var nodes = [];
+    if (sm) {
+      var edges = sm.edge_sidecar_to_children && sm.edge_sidecar_to_children.edges;
+      if (edges && edges.length) {
+        for (var n = 0; n < edges.length; n++) nodes.push(edges[n].node || edges[n]);
+      } else {
+        nodes.push(sm);
+      }
+    }
+
+    var media = [], usedImg = {}, usedVid = {};
+    var imgCount = 0, videoCount = 0, videoSlot = 0, usedAudio = {}, dashVideoCount = 0;
+
+    function pushImage(url) {
+      if (!url || usedImg[url]) return;
+      usedImg[url] = 1;
+      imgCount++;
+      media.push({
+        url: url, kind: 'image', quality: '原图',
+        name: 'instagram_' + imgCount + '.jpg',
+        thumbnail: url, headers: mediaHeaders(), index: media.length + 1
+      });
+    }
+
+    function pushVideo(url, audio, thumb, progressive) {
+      if (!url || usedVid[url]) return false;
+      usedVid[url] = 1;
+      videoCount++;
+      if (audio) usedAudio[audio] = 1;
+      var isHls = url.indexOf('.m3u8') >= 0;
+      var item = {
+        url: url, kind: 'video',
+        quality: isHls ? 'HLS' : (progressive ? '原画（含音轨）' : 'DASH 视频轨'),
+        name: 'instagram_video_' + videoCount + '.mp4',
+        thumbnail: thumb || '',
+        isHls: isHls,
+        headers: mediaHeaders(),
+        index: media.length + 1
+      };
+      if (audio) { item.audioUrl = audio; item.audioHeaders = mediaHeaders(); }
+      media.push(item);
+      return true;
+    }
+
+    for (var p = 0; p < nodes.length; p++) {
+      var node = nodes[p] || {};
+      var isVideo = node.is_video === true ||
+        !!((node.video_url && String(node.video_url).indexOf('http') === 0) ||
+           (node.video_versions && node.video_versions.length));
+      var thumb = nodeImage(node);
+
+      if (!isVideo) { pushImage(thumb); continue; }
+
+      // 口径与原版一致：单文件渐进式 mp4 优先，DASH 分轨（video_url + 音频轨）只作兜底
+      var ownVv = (node.video_versions && node.video_versions.length) ? nodeVideo(node) : '';
+      var vidUrl = ownVv;
+      var progressive = !!ownVv;
+      if (!vidUrl && pageVideos[videoSlot]) { vidUrl = pageVideos[videoSlot]; progressive = true; }
+      if (!vidUrl) vidUrl = nodeVideo(node); // 只有 DASH 视频轨时（无音轨）
+      /* 音轨只在「不是单文件渐进式」且同槽位确有音频轨时挂；匹配不到就不挂（宁可不挂也不拼错轨） */
+      if (!progressive && vidUrl) dashVideoCount++;
+      var audio = (!progressive && vidUrl) ? (pageAudios[videoSlot] || '') : '';
+      /* 槽位只在真的产出了一条视频时前移：空地址/重复地址不会把后面的视频顶错位 */
+      if (pushVideo(vidUrl, audio, thumb, progressive)) videoSlot++;
+    }
+
+    // embed 完全拿不到数据时，退回主站页的 carousel_media / image_versions2
+    if (!media.length && html) {
+      var carousels = blocks(html, 'carousel_media');
+      var children = carousels.length ? topElements(carousels[0]) : [];
+      if (children.length) {
+        for (var c = 0; c < children.length; c++) {
+          var child = children[c];
+          var ivBlock = blocks(child, 'image_versions2')[0] || '';
+          var cImg = bestCandidate(ivBlock) || normalizeImage(strField(child, 'display_url'));
+          var cvv = blocks(child, 'video_versions');
+          if (cvv.length) {
+            // 视频子项：它的 image_versions2 只是首帧封面，别当帖子图片再收一张
+            var cels = topElements(cvv[0]);
+            for (var ce = 0; ce < cels.length; ce++) {
+              var cu = secure(strField(cels[ce], 'url'));
+              if (!cu) continue;
+              /* 子项里也可能混进 m78 音频（DASH 帖子）：跳过，别当成视频 */
+              if (isAudioTrack(cu, numField(cels[ce], 'type'))) continue;
+              pushVideo(cu, '', cImg, true);
+              break;
+            }
+          } else if (cImg) {
+            pushImage(cImg);
+          }
+        }
+      } else {
+        var ivs = blocks(html, 'image_versions2');
+        for (var iv = 0; iv < ivs.length; iv++) {
+          // 视频首帧也带 image_versions2，别把它当帖子图片
+          if (ivs[iv].indexOf('first_frame') >= 0) continue;
+          var single = bestCandidate(ivs[iv]);
+          if (single) { pushImage(single); break; }
+        }
+      }
+      if (!media.length && pageVideos.length) {
+        for (var pv = 0; pv < pageVideos.length; pv++) {
+          // video_versions 是单文件渐进式（自带音轨），不再挂 audioUrl
+          pushVideo(pageVideos[pv], '', ogImage, true);
+        }
+      }
+    }
+
+    // ⑤ 一张都没有但 og:image 在：把封面当一张图（原版同款兜底）
+    if (!media.length && ogImage) pushImage(ogImage);
+
+    if (!media.length) {
+      var blob = (embed.html || '') + html;
+      var st = page.status || embed.status;
+      /* 两条来源都没内容且是请求层报错（status 0）＝ 网络问题，别报成「帖子不存在」 */
+      if (!st && !blob && (page.error || embed.error)) {
+        fail('UNSUPPORTED', 'Instagram 页面取不到（网络超时，不是风控）：' + (page.error || embed.error));
+        return;
+      }
+      if (st === 401 || st === 403 || st === 429 ||
+        /Please wait a few minutes|请稍后再试|操作过于频繁/i.test(blob)) {
+        fail('BLOCKED', 'Instagram 限流或风控（HTTP ' + st + '）：请稍后再试');
+        return;
+      }
+      if (/链接可能已损坏|帖子可能已被移除|may have been removed|isn.t available|Sorry, this page/i.test(blob)) {
+        fail('NOT_FOUND', '帖子不存在或已被移除');
+        return;
+      }
+      // 两条来源都没有 data：Instagram 对「不存在 / 私密 / 年龄限制」都回同一个空壳页，
+      // 无法再细分，如实说明并提示登录可再看一眼（匿名只能解析公开帖）。
+      if (!ogTitle && !sm) {
+        fail('NOT_FOUND', '取不到媒体：帖子可能已删除，或是私密/年龄受限内容（匿名只能解析公开帖，登录后可再试）');
+        return;
+      }
+      if (!cookie) {
+        fail('NEED_LOGIN', '取不到媒体：该帖可能是私密/年龄受限内容，请在账号页登录 Instagram 后再试');
+        return;
+      }
+      fail('NOT_FOUND', '取不到媒体：帖子可能已删除，或页面结构变了');
+      return;
+    }
+
+    // ⑥ 元数据：embed 的结构化字段优先，og 兜底
+    var owner = (sm && sm.owner) || {};
+    var captionEdges = sm && sm.edge_media_to_caption && sm.edge_media_to_caption.edges;
+    var embedCaption = (captionEdges && captionEdges[0] && captionEdges[0].node && captionEdges[0].node.text) || '';
+    var caption = (ogTitle ? captionOf(ogTitle) : '') || embedCaption || '';
+    var title = caption ? String(caption).split('\n')[0].slice(0, 120) : ('instagram_' + code);
+    var author = String(owner.full_name || '') || (ogTitle ? authorOf(ogTitle) : '');
+    var authorId = String(owner.username || '') || authorIdOf(ogDesc);
+    var ts = Number((sm && sm.taken_at_timestamp) || 0) || timestampOf(ogDesc);
+
+    // ⑦ 序号补全（宿主命名模板用 index/total，缺失不影响下载）
+    for (var t = 0; t < media.length; t++) { media[t].index = t + 1; media[t].total = media.length; }
+
+    var notice = [];
+    if (!cookie) notice.push('未登录：只解析公开帖子（私密/年龄受限帖需要登录）');
+    if (Object.keys(usedAudio).length) notice.push('DASH 分轨：已附音频轨，下载时宿主自动合轨');
+    if (dashVideoCount && pageAudios.length && !Object.keys(usedAudio).length) {
+      notice.push('页面里有 ' + pageAudios.length + ' 条音频轨（m78），但没匹配到对应的视频轨，按原版口径不挂音轨（避免音画错配）');
+    }
+    if (imgCount > 1) notice.push('多图轮播，共 ' + imgCount + ' 张');
+
+    finish({
+      ok: true,
+      title: title,
+      cover: ogImage || (media[0] && media[0].thumbnail) || media[0].url,
+      meta: {
+        platform: 'instagram',
+        title: title,
+        author: author,
+        authorId: authorId,
+        timestamp: ts,
+        quality: videoCount ? '视频' : '原图'
+      },
+      media: media,
+      folder: authorId || ('instagram_' + code),
+      notice: notice.join('；')
+    });
+  }
+
+  try { await main(); } catch (e) { fail('UNSUPPORTED', 'Instagram 请求失败（网络超时，不是风控）：' + msgOf(e)); }
+})();
+</script>
+</body>
+</html>

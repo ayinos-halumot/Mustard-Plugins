@@ -1,0 +1,374 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>X</title></head>
+<body>
+<script>
+/**
+ * X（Twitter）媒体插件（Mustard 插件规范 spec 1.0）
+ *
+ * 对照 YunX 原版 data/network/video/TwitterParser.kt：
+ *  - 主通道：GET https://cdn.syndication.twimg.com/tweet-result?id={id}&lang=en&token={token}
+ *      token = ((id/1e15)*π).toString(36) 去掉 0 与小数点（原版 [embedToken]）
+ *      token 失败时依次退 '' 与 '0'（原版同样是三次尝试）
+ *  - 图片：photos[].url → 追加 ?name=orig（原图）
+ *  - 视频/动图：mediaDetails[].video_info.variants → 优先 video/mp4，按 /<宽>x<高>/ 面积最大、
+ *      面积相同看 bit_rate；没有 mp4 退 m3u8（isHls）
+ *  - 兜底：cdn.syndication 返回 Tombstone/无媒体时改走 api.fxtwitter.com（开源镜像）
+ */
+(async function () {
+  'use strict';
+
+  /* ───────── 桥兼容层 ───────── */
+  (function () {
+    if (window.mustard && window.mustard.request && window.mustard.finish) return;
+    var N = window.mustardNative;
+    if (!N) return;
+    window.mustard = {
+      request: function (a) {
+        return new Promise(function (resolve, reject) {
+          var raw;
+          try { raw = N.request(JSON.stringify(a || {})); }
+          catch (e) { reject(e); return; }
+          var o;
+          try { o = JSON.parse(raw); }
+          catch (e) { reject(new Error('桥返回的不是 JSON')); return; }
+          if (o && o.__error) { reject(new Error(o.message || o.__error)); return; }
+          resolve(o);
+        });
+      },
+      session: function () { try { return N.session(); } catch (e) { return ''; } },
+      log: function (m) { try { N.log(String(m)); } catch (e) { /* 忽略 */ } },
+      finish: function (p) { try { N.finish(JSON.stringify(p)); } catch (e) { /* 忽略 */ } }
+    };
+  })();
+
+  function arg(name) {
+    try { return new URL(location.href).searchParams.get(name) || ''; }
+    catch (e) { return ''; }
+  }
+  function msgOf(e) { return String((e && e.message) || e); }
+  function pick(o) {
+    if (!o) return null;
+    if (typeof o === 'object') return o;
+    try { return JSON.parse(o); } catch (e) { return null; }
+  }
+  function isObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+
+  var done = false;
+  function finish(payload) {
+    if (done) return;
+    done = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message) { finish({ ok: false, error: { code: code, message: message } }); }
+
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  /* ───────────────── 全局超时预算（对齐 plugin.json 的 timeoutSec） ─────────────────
+     主通道 3 个 token + 兜底通道 ≈ 最坏 80s，而宿主按 manifest 的 timeoutSec=45s 判超时。
+     这里先扣一层预算：留 8 秒收尾与回传，任何单个请求都不许跨过 deadline；
+     到点直接报「解析超时」，不把慢网络说成风控。 */
+  var BUDGET_SEC = 45; /* ★ 必须与 plugin.json 的 timeoutSec 一致 */
+  var DEADLINE = Date.now() + (BUDGET_SEC - 8) * 1000;
+
+  function budgetLeftMs() { return DEADLINE - Date.now(); }
+  function timeoutError() {
+    var e = new Error('解析超时（网络慢或被风控）');
+    e.code = 'UNSUPPORTED';
+    e.timeout = true;
+    return e;
+  }
+  function isTimeout(e) { return !!(e && e.timeout); }
+
+  /** 所有请求都走这里：到点即抛超时；单个请求的 timeoutSec 取 min(原值, 剩余秒)，下限 4 秒 */
+  async function request(opts) {
+    var leftMs = budgetLeftMs();
+    if (leftMs <= 0) throw timeoutError();
+    var a = {}, k;
+    for (k in opts) { if (Object.prototype.hasOwnProperty.call(opts, k)) a[k] = opts[k]; }
+    a.timeoutSec = Math.max(4, Math.min(Number(opts && opts.timeoutSec) || 20, Math.floor(leftMs / 1000)));
+    return mustard.request(a);
+  }
+  var cookie = '';
+  try { cookie = String((pick(mustard.session()) || {}).cookie || ''); } catch (e) { cookie = ''; }
+
+  function apiHeaders(accept) {
+    var h = { 'User-Agent': UA, 'Referer': 'https://x.com/', 'Accept': accept || 'application/json, text/plain, */*' };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+  function mediaHeaders() {
+    var h = { 'User-Agent': UA, 'Referer': 'https://x.com/' };
+    if (cookie) h['Cookie'] = cookie;
+    return h;
+  }
+
+  /* ───────────────────── 纯函数（与原版一一对应） ───────────────────── */
+
+  /** 原版 embedToken：((id/1e15)*π).toString(36) 去掉 0 与小数点 */
+  function embedToken(id) {
+    var n = Number(id);
+    if (!isFinite(n) || n <= 0) return '';
+    return (n / 1e15 * Math.PI).toString(36).replace(/(0+|\.)/g, '');
+  }
+
+  /** 图片取原图：去掉已有 query，统一 ?name=orig */
+  function originalPhoto(url) {
+    if (!url) return '';
+    return String(url).split('?')[0] + '?name=orig';
+  }
+
+  var RESOLUTION = /\/(\d{2,5})x(\d{2,5})\//;
+
+  function bitrateLabel(rate) {
+    if (!rate || rate <= 0) return '';
+    return (rate / 1e6).toFixed(1) + ' Mbps';
+  }
+
+  /**
+   * 选最高画质：优先 mp4（URL 里的 /宽x高/ 面积最大，面积相同看 bit_rate），
+   * 没有 mp4 退 m3u8。返回 { url, label } 或 null。
+   */
+  function chooseVariant(candidates) {
+    var best = null, bestArea = -1, bestRate = -1, hls = '';
+    for (var i = 0; i < candidates.length; i++) {
+      var v = candidates[i];
+      if (!v || !v.src) continue;
+      var type = String(v.type || '');
+      if (type.toLowerCase().indexOf('mpegurl') >= 0 || v.src.toLowerCase().indexOf('.m3u8') >= 0) {
+        if (!hls) hls = v.src;
+        continue;
+      }
+      if (type.toLowerCase().indexOf('mp4') < 0 && v.src.toLowerCase().indexOf('.mp4') < 0) continue;
+      var res = RESOLUTION.exec(v.src);
+      var area = res ? (Number(res[1]) * Number(res[2])) : 0;
+      var rate = Number(v.bitRate || 0);
+      if (area > bestArea || (area === bestArea && rate > bestRate)) {
+        bestArea = area; bestRate = rate;
+        best = { url: v.src, label: res ? (res[1] + '×' + res[2]) : bitrateLabel(rate) };
+      }
+    }
+    if (best) return best;
+    return hls ? { url: hls, label: 'HLS' } : null;
+  }
+
+  /** 两种字段写法都吃：type|content_type、src|url（聚合接口用前者，镜像用后者） */
+  function variantsOf(videoInfo) {
+    var arr = (videoInfo && (videoInfo.variants || videoInfo.variants_v2)) || [];
+    var out = [];
+    for (var i = 0; i < arr.length; i++) {
+      var v = arr[i] || {};
+      out.push({
+        type: String(v.type || v.content_type || ''),
+        src: String(v.src || v.url || ''),
+        bitRate: Number(v.bit_rate || v.bitrate || 0)
+      });
+    }
+    return out;
+  }
+
+  function parseCreatedAt(value) {
+    if (!value) return 0;
+    var t = Date.parse(value);
+    if (!isNaN(t)) return Math.floor(t / 1000);
+    return 0;
+  }
+
+  function firstLine(text) { return String(text || '').split('\n')[0]; }
+
+  /* ───────────────────────────── 主流程 ───────────────────────────── */
+
+  var target = arg('url');
+  if (!target) { fail('UNSUPPORTED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
+
+  // 跟踪参数（?s=20&t=…）不影响 id 提取；这里也接受 /i/status/ 与 /i/web/status/ 两种短形态
+  var mm = /(?:x|twitter)\.com\/(?:[^\/\s]+\/)?status(?:es)?\/(\d{5,25})/i.exec(target)
+    || /(?:x|twitter)\.com\/i\/(?:web\/)?status\/(\d{5,25})/i.exec(target);
+  if (!mm) { fail('UNSUPPORTED', '识别不出推文 id（支持 /<user>/status/<id>、/i/status/<id>、/i/web/status/<id>）'); return; }
+  var id = mm[1];
+
+  var state = { tombstone: false, primaryStatus: 0, fallbackStatus: 0, message: '' };
+
+  /** 主通道：X 嵌入接口；帖子不可见（Tombstone）/无媒体时返回 null，交给兜底 */
+  async function parseSyndication() {
+    var tokens = [embedToken(id), '', '0'];
+    var body = null, lastStatus = 0;
+    for (var i = 0; i < tokens.length; i++) {
+      var url = 'https://cdn.syndication.twimg.com/tweet-result?id=' + id + '&lang=en&token=' + encodeURIComponent(tokens[i]);
+      var r = await request({ url: url, headers: apiHeaders(), as: 'text', timeoutSec: 20 });
+      lastStatus = r.status || 0;
+      if (lastStatus >= 200 && lastStatus < 300) {
+        var j = pick(r.body);
+        if (isObject(j)) { body = j; break; }
+      }
+      /* 原版（TwitterParser.kt:80-86）只有 2xx 才 break：401/403/429 也继续换下一个 token，
+         因为 token 不对时 syndication 会直接回 4xx，提前退出会白白丢掉能成功的那一个。 */
+    }
+    state.primaryStatus = lastStatus;
+    if (!body) return null;
+    if (String(body.__typename || '') === 'TweetTombstone') { state.tombstone = true; return null; }
+    if (!body.id && !body.id_str && !body.text) return null;
+
+    var user = isObject(body.user) ? body.user : {};
+    var text = String(body.text || '');
+    var createdAt = body.created_at || body.created_at_timestamp || '';
+
+    var media = [], seen = {}, cover = '', imgIndex = 0, videoIndex = 0;
+
+    // ① 图片（photos[] 是原图基址）
+    var photos = Array.isArray(body.photos) ? body.photos : [];
+    for (var p = 0; p < photos.length; p++) {
+      var raw = photos[p] && photos[p].url;
+      var orig = originalPhoto(raw);
+      if (!orig || seen[orig]) continue;
+      seen[orig] = 1;
+      imgIndex++;
+      if (!cover) cover = orig;
+      media.push({
+        url: orig, kind: 'image', quality: '原图', name: 'x_' + imgIndex + '.jpg',
+        thumbnail: orig, headers: mediaHeaders(), index: imgIndex
+      });
+    }
+
+    // ② 视频 / 动图（mediaDetails[] 含 video_info.variants）
+    var details = Array.isArray(body.mediaDetails) ? body.mediaDetails : [];
+    for (var d = 0; d < details.length; d++) {
+      var item = details[d] || {};
+      var type = String(item.type || '');
+      var still = item.media_url_https || '';
+      if (!cover && still) cover = originalPhoto(still);
+      if (type !== 'video' && type !== 'animated_gif') continue;
+      var best = chooseVariant(variantsOf(item.video_info));
+      if (!best || !best.url || seen[best.url]) continue;
+      seen[best.url] = 1;
+      videoIndex++;
+      media.push({
+        url: best.url,
+        kind: 'video',
+        quality: type === 'animated_gif' ? '动图' : best.label,
+        name: 'x_video_' + videoIndex + '.mp4',
+        thumbnail: still ? originalPhoto(still) : '',
+        isHls: best.url.indexOf('.m3u8') >= 0,
+        headers: mediaHeaders(),
+        index: imgIndex + videoIndex
+      });
+    }
+
+    return {
+      title: firstLine(text) || ('x_' + id),
+      author: String(user.name || ''),
+      authorId: String(user.screen_name || ''),
+      text: text,
+      cover: cover,
+      timestamp: parseCreatedAt(createdAt),
+      media: media
+    };
+  }
+
+  /** 兜底通道：api.fxtwitter.com（返回 tweet.media.all[]） */
+  async function parseFallback() {
+    var r = await request({
+      url: 'https://api.fxtwitter.com/i/status/' + id,
+      headers: { 'User-Agent': UA, 'Accept': 'application/json' },
+      as: 'json', timeoutSec: 20
+    });
+    state.fallbackStatus = r.status || 0;
+    if (!(r.status >= 200 && r.status < 300)) return null;
+    var root = pick(r.body);
+    var tweet = root && root.tweet;
+    if (!isObject(tweet)) return null;
+
+    var author = isObject(tweet.author) ? tweet.author : {};
+    var all = (tweet.media && tweet.media.all) || [];
+    var media = [], seen = {}, cover = '', imgIndex = 0, videoIndex = 0;
+    for (var i = 0; i < all.length; i++) {
+      var it = all[i] || {};
+      var t = String(it.type || '');
+      if (t === 'photo') {
+        var u = originalPhoto(it.url);
+        if (!u || seen[u]) continue;
+        seen[u] = 1; imgIndex++;
+        if (!cover) cover = u;
+        media.push({
+          url: u, kind: 'image', quality: '原图', name: 'x_' + imgIndex + '.jpg',
+          thumbnail: u, headers: mediaHeaders(), index: imgIndex
+        });
+      } else if (t === 'video' || t === 'gif') {
+        var best = chooseVariant(variantsOf(it));
+        if (!best || !best.url || seen[best.url]) continue;
+        seen[best.url] = 1; videoIndex++;
+        media.push({
+          url: best.url, kind: 'video',
+          quality: t === 'gif' ? '动图' : best.label,
+          name: 'x_video_' + videoIndex + '.mp4',
+          thumbnail: it.thumbnail_url || it.poster || '',
+          isHls: best.url.indexOf('.m3u8') >= 0,
+          headers: mediaHeaders(), index: imgIndex + videoIndex
+        });
+      }
+    }
+
+    return {
+      title: firstLine(tweet.text) || ('x_' + id),
+      author: String(author.name || ''),
+      authorId: String(author.screen_name || ''),
+      text: String(tweet.text || ''),
+      cover: cover,
+      timestamp: Number(tweet.created_timestamp || 0) || 0,
+      media: media
+    };
+  }
+
+  try {
+    var primary = null, fallback = null;
+    try { primary = await parseSyndication(); } catch (e) { if (isTimeout(e)) throw e; primary = null; }
+    if (!primary || !primary.media.length) {
+      try { fallback = await parseFallback(); } catch (e) { if (isTimeout(e)) throw e; fallback = null; }
+    }
+    var result = (primary && primary.media.length) ? primary : (fallback && fallback.media.length ? fallback : null);
+
+    if (!result) {
+      var st = state.primaryStatus;
+      var fst = state.fallbackStatus;
+      if (state.tombstone) { fail('NEED_LOGIN', '该帖子是受限/敏感内容（Tombstone），X 需要登录 Cookie 才给媒体'); return; }
+      if (st === 401 || st === 403 || st === 429 || fst === 401 || fst === 403 || fst === 429) {
+        fail('BLOCKED', 'X 风控拦截（HTTP ' + (st || fst) + '），请稍后重试');
+        return;
+      }
+      if (st === 404 || st === 410 || fst === 404 || fst === 410) { fail('NOT_FOUND', '帖子不存在或已删除'); return; }
+      if (primary && !primary.media.length) { fail('UNSUPPORTED', '这条帖子里没有可下载的图片或视频'); return; }
+      fail('NEED_LOGIN', '取不到媒体：公开接口可能已改，或该帖子需要登录 Cookie 才能看');
+      return;
+    }
+
+    var notice = [];
+    for (var mi = 0; mi < result.media.length; mi++) {
+      result.media[mi].index = mi + 1;
+      result.media[mi].total = result.media.length;
+    }
+    if (fallback && result === fallback) notice.push('已走 fxtwitter 兜底通道（cdn.syndication 未给出媒体）');
+    if (!cookie && state.tombstone) notice.push('未带登录 Cookie');
+
+    finish({
+      ok: true,
+      title: result.title,
+      cover: result.cover,
+      meta: {
+        platform: 'x',
+        title: result.title,
+        author: result.author,
+        authorId: result.authorId,
+        quality: (result.media[0] && result.media[0].quality) || ''
+      },
+      media: result.media,
+      folder: result.authorId || ('x_' + id),
+      notice: notice.join('；')
+    });
+  } catch (e) {
+    if (isTimeout(e)) fail('UNSUPPORTED', e.message);
+    else fail('UNSUPPORTED', 'X 请求失败（网络超时，不是风控）：' + msgOf(e));
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+{
+  "id": "instagram",
+  "name": "Instagram",
+  "version": 1,
+  "spec": "1.0",
+  "minApp": "2.0.0",
+  "type": "media",
+  "description": "Instagram 帖子/Reels：页面 HTML 的 video_versions 取单文件 mp4（合轨只作兜底）、image_versions2 取最大候选并还原成原图参数；多图轮播逐张展开",
+  "author": "Mustard",
+  "match": [
+    "^https?://(?:www\\.)?instagram\\.com/(?:[A-Za-z]{2}(?:-[A-Za-z]{2,4})?/)?(?:p|reel|reels|tv)/[\\w-]+",
+    "^https?://(?:www\\.)?instagr\\.am/(?:p|reel|tv)/[\\w-]+"
+  ],
+  "permissions": [
+    "request:*.instagram.com",
+    "request:*.cdninstagram.com",
+    "request:*.fbcdn.net",
+    "session",
+    "login",
+    "download"
+  ],
+  "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "timeoutSec": 60,
+  "login": {
+    "url": "https://www.instagram.com/accounts/login/",
+    "domains": ["instagram.com", "www.instagram.com"],
+    "cookieDomains": ["instagram.com"]
+  }
+}

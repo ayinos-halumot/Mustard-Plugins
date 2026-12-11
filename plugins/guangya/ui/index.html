@@ -1,0 +1,438 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>光鸭云盘插件</title>
+<script>
+/**
+ * 宿主 facade 垫片：宿主只挂了 `window.mustardNative.*`（JSON 字符串进、JSON 字符串出），
+ * 插件规范写的是 `mustard.request({...})` / `mustard.finish({...})`。这里做对象 ↔ 字符串转换，
+ * 同步返回所以 `await` 同样成立；宿主若自己注入过 facade 就整体跳过。
+ */
+(function () {
+  if (window.mustard) return;
+  var N = window.mustardNative;
+  function raw(name, arg) {
+    try {
+      if (!N || typeof N[name] !== 'function') return '';
+      return arg === undefined ? N[name]() : N[name](arg);
+    } catch (e) {
+      return '{"__error":"E_BRIDGE","message":"' + String((e && e.message) || e).replace(/["\\]/g, ' ') + '"}';
+    }
+  }
+  function parse(text, fallback) {
+    try {
+      var v = JSON.parse(text);
+      return v === null || v === undefined ? fallback : v;
+    } catch (e) {
+      return fallback;
+    }
+  }
+  window.mustard = {
+    request: function (args) {
+      return parse(raw('request', JSON.stringify(args || {})), { __error: 'E_PARSE', message: '宿主 request 返回无法解析' });
+    },
+    session: function () {
+      return parse(raw('session'), {});
+    },
+    setting: function (key) {
+      return raw('setting', String(key == null ? '' : key));
+    },
+    device: function (args) {
+      return parse(raw('device', JSON.stringify(args || {})), {});
+    },
+    log: function (msg) {
+      raw('log', String(msg == null ? '' : msg));
+    },
+    finish: function (payload) {
+      var text = JSON.stringify(payload || {});
+      if (N && typeof N.finish === 'function') N.finish(text);
+    }
+  };
+})();
+</script>
+<script>
+/**
+ * 光鸭云盘（type=drive）—— 契约：
+ *   ?action=list&url=<分享链接>[&pdir=<子目录 fileId>]  → { ok, drive:'guangya', shareId, title, files:[{fid,name,size,isDir}] }
+ *   ?action=direct&url=<分享链接>&fid=<fileId>          → { ok, url, headers }
+ *
+ * 接口（对齐 YunX 的 GuangYaApi.kt / GuangYaConstants.kt）：
+ *   1) POST https://api.guangyapan.com/userres/v1/get_share_access_token   {shareId, code}
+ *      —— code 空串表示不需要提取码；业务码 209 = 提取码错误，200/201/202 = 分享不可用
+ *   2) POST .../userres/v1/get_share_summary                               {shareId}   取标题（失败不阻断）
+ *   3) POST .../userres/v1/get_share_page_files_list
+ *      {parentId, pageSize:100, orderBy:0, sortType:0, accessToken, cursor?}
+ *      —— 游标翻页；hasMore / total 两个字段都不给时才退回「本页满 100 且给了游标」
+ *   4) POST .../userres/v1/get_share_download_url                          {fileId, accessToken}
+ *      —— 业务码 207「分享者未开启免登录下载」＝必须登录态转存，插件报 NEED_LOGIN
+ *
+ * 业务公共头：Accept / Content-Type / User-Agent / Origin / Referer / dt:4 / did:<32位hex> / traceparent。
+ * `did` 是业务 API 必需设备头：优先 session.device_id，其次 mustard.device().androidId，最后随机 32 位 hex。
+ *
+ * 登录态：光鸭的鉴权是 Bearer access_token（网页登录只落 Cookie，换不到 token），
+ * 所以插件按 session 里的 access_token / accessToken / token / extra.access_token 取；
+ * 取不到又碰上 207/受限分享时，返回 NEED_LOGIN 并说明原因。
+ */
+(async function () {
+  var API = 'https://api.guangyapan.com';
+  var WEB = 'https://www.guangyapan.com';
+  var UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+  var PAGE_SIZE = 100;
+  var MAX_PAGES = 200;
+
+  var finished = false;
+  function done(payload) {
+    if (finished) return;
+    finished = true;
+    mustard.finish(payload);
+  }
+  function fail(code, message, extra) {
+    var out = { ok: false, error: { code: code, message: message } };
+    if (extra) for (var k in extra) out[k] = extra[k];
+    done(out);
+  }
+  function first() {
+    for (var i = 0; i < arguments.length; i++) {
+      var v = arguments[i];
+      if (typeof v === 'string' && v.replace(/\s/g, '') !== '') return v.trim();
+    }
+    return '';
+  }
+
+  var q = new URLSearchParams(location.search);
+  var action = q.get('action') || 'list';
+  var shareUrl = q.get('url') || '';
+  var fidArg = q.get('fid') || '';
+  var pdirArg = q.get('pdir') || '';
+
+  if (!shareUrl) return fail('BAD_ARGS', '缺少 url（分享链接）');
+  var shareId = shareIdOf(shareUrl);
+  if (!shareId) return fail('BAD_ARGS', '不是光鸭分享链接，取不到 /s/<shareId>：' + shareUrl);
+  if (action !== 'list' && action !== 'direct') return fail('BAD_ARGS', '未知 action：' + action);
+  if (action === 'direct' && !fidArg) return fail('BAD_ARGS', 'direct 需要 fid');
+
+  var notices = [];
+  var session = {};
+  var ctx = { token: '', did: '' };
+  var passcode = passCodeOf(shareUrl, q);
+
+  try {
+    session = await getSession();
+    ctx.token = pick(session, ['access_token', 'accessToken', 'token', 'app_token', 'appToken']);
+    ctx.did = pick(session, ['device_id', 'deviceId', 'x_device_id']) || await androidIdFromDevice();
+
+    if (action === 'list') {
+      var access = await shareToken(shareId, passcode);
+      var title = await shareTitle(shareId);
+      var files = await listFiles(access, pdirArg);
+      done({
+        ok: true,
+        drive: 'guangya',
+        shareId: shareId,
+        title: title || '\u5149\u9e2d\u4e91\u76d8\u5206\u4eab',
+        files: files.map(function (f) {
+          return { fid: f.fid, name: f.name, size: f.size, isDir: f.isDir };
+        }),
+        notice: notices.join('\n')
+      });
+      return;
+    }
+
+    var access2 = await shareToken(shareId, passcode);
+    var link = await shareDownload(fidArg, access2);
+    done({
+      ok: true,
+      drive: 'guangya',
+      url: link.url,
+      filename: link.filename,
+      size: link.size,
+      headers: {
+        'User-Agent': UA,
+        'Referer': WEB + '/',
+        'Origin': WEB
+      },
+      notice: notices.join('\n')
+    });
+  } catch (e) {
+    if (finished) return;
+    var extra = notices.length ? { notice: notices.join('\n') } : undefined;
+    fail((e && e.code) || 'NOT_FOUND', (e && e.message) || '光鸭解析失败', extra);
+  }
+
+  // ------------------------------------------------------------------ 业务
+
+  function shareIdOf(link) {
+    var s = String(link).replace(/#[\s\S]*$/, '');
+    var m = s.match(/guangyapan\.com\/s\/([0-9A-Za-z_-]+)/i);
+    if (m) return m[1];
+    m = s.match(/\/s\/([0-9A-Za-z_-]{6,})/);
+    return m ? m[1] : '';
+  }
+
+  /** 提取码：宿主传的 ?pwd=，其次链接上的 ?pwd= / ?code= */
+  function passCodeOf(link, params) {
+    var v = params.get('pwd') || params.get('passcode') || params.get('code') || '';
+    if (v) return String(v).replace(/[^0-9A-Za-z]/g, '');
+    try {
+      var u = new URL(String(link).replace(/#[\s\S]*$/, ''));
+      v = u.searchParams.get('pwd') || u.searchParams.get('code') || '';
+      if (v) return String(v).replace(/[^0-9A-Za-z]/g, '');
+    } catch (e) { /* ignore */ }
+    return '';
+  }
+
+  async function getSession() {
+    var s = mustard.session();
+    if (s && typeof s.then === 'function') s = await s;
+    return s && typeof s === 'object' ? s : {};
+  }
+
+  function pick(sess, keys) {
+    if (!sess) return '';
+    var scopes = [sess, sess.extra, sess.guangya, sess.credentials, sess.auth];
+    for (var s = 0; s < scopes.length; s++) {
+      var o = scopes[s];
+      if (typeof o === 'string') {
+        try { o = JSON.parse(o); } catch (e) { continue; }
+      }
+      if (!o || typeof o !== 'object') continue;
+      for (var i = 0; i < keys.length; i++) {
+        var v = o[keys[i]];
+        if (typeof v === 'string' && v) return v;
+      }
+    }
+    return '';
+  }
+
+  /**
+   * 宿主 facade 的 mustard.device 是 Promise（PluginRuntime.kt 的 FACADE 用 Promise.resolve 包了一层），
+   * 按同步值判断会恒空 —— 必须 await，否则 did 每次解析都换一个随机值。
+   */
+  async function androidIdFromDevice() {
+    try {
+      var d = mustard.device({ fields: ['androidId'] });
+      if (d && typeof d.then === 'function') d = await d;
+      return (d && d.androidId) || '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function randomHex(n) {
+    var out = '';
+    try {
+      var buf = new Uint8Array(n);
+      (window.crypto || window.msCrypto).getRandomValues(buf);
+      for (var i = 0; i < n; i++) out += ('0' + (buf[i] & 0xff).toString(16)).slice(-2);
+      return out;
+    } catch (e) {
+      for (var j = 0; j < n * 2; j++) out += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+      return out;
+    }
+  }
+
+  /** 业务 API 必需的设备 id：32 位 hex，取不到就用稳定兜底值（同一次运行内保持不变） */
+  var fallbackDid = '';
+  function deviceId() {
+    if (ctx.did && /^[0-9A-Za-z]{8,64}$/.test(ctx.did)) return ctx.did;
+    if (!fallbackDid) fallbackDid = randomHex(16);
+    return fallbackDid;
+  }
+
+  function traceparent() {
+    return '00-' + randomHex(16) + '-' + randomHex(8) + '-01';
+  }
+
+  function headersFor(extra) {
+    var h = {
+      'Accept': 'application/json, text/plain, */*',
+      'Content-Type': 'application/json',
+      'User-Agent': UA,
+      'Origin': WEB,
+      'Referer': WEB + '/',
+      'dt': '4',
+      'did': deviceId(),
+      'traceparent': traceparent(),
+      'Accept-Language': 'zh-CN'
+    };
+    if (ctx.token) h['Authorization'] = 'Bearer ' + ctx.token;
+    if (extra) for (var k in extra) h[k] = extra[k];
+    return h;
+  }
+
+  async function rq(args) {
+    var r = mustard.request(args);
+    if (r && typeof r.then === 'function') r = await r;
+    if (!r) throw { code: 'NOT_FOUND', message: '宿主代理没有返回结果' };
+    if (r.__error) throw { code: 'NOT_FOUND', message: '宿主代理请求失败：' + (r.message || r.__error) };
+    return r;
+  }
+
+  function parseJson(text) {
+    if (text && typeof text === 'object') return text;
+    try { return JSON.parse(text || ''); } catch (e) { return null; }
+  }
+
+  /** 光鸭业务码 → 契约错误码 */
+  function gyError(json, status) {
+    var code = json ? String(json.code == null ? '' : json.code) : '';
+    var msg = first(json && json.msg, json && json.message, 'HTTP ' + status);
+    if (code === '207' || code === '205' || code === '206' || code === '504') {
+      return {
+        code: 'NEED_LOGIN',
+        message: '\u5149\u9e2d\u5206\u4eab\u9650\u5236\uff1a' + msg + '\uff08\u9700\u767b\u5f55\u540e\u8f6c\u5b58\u518d\u53d6\u94fe\uff0c\u63d2\u4ef6\u65e0\u6cd5\u5b8c\u6210\u8f6c\u5b58\uff09'
+      };
+    }
+    if (code === '209') return { code: 'BAD_ARGS', message: '\u5149\u9e2d\u63d0\u53d6\u7801\u9519\u8bef\uff1a' + msg };
+    if (code === '200' || code === '201' || code === '202') {
+      return { code: 'NOT_FOUND', message: '\u5149\u9e2d\u5206\u4eab\u4e0d\u53ef\u7528\uff1a' + msg };
+    }
+    if (code === '112') return { code: 'NOT_FOUND', message: '\u5149\u9e2d\u5206\u4eab\u4e0d\u5b58\u5728\u6216\u53c2\u6570\u4e0d\u5bf9\uff08code 112\uff09\uff1a' + msg };
+    if (status === 401 || status === 403) return { code: 'NEED_LOGIN', message: '\u5149\u9e2d\u767b\u5f55\u6001\u65e0\u6548\uff1a' + msg };
+    if (status === 404) return { code: 'NOT_FOUND', message: '\u5149\u9e2d\u5206\u4eab\u4e0d\u5b58\u5728\uff1a' + msg };
+    if (status === 429) return { code: 'BLOCKED', message: '\u5149\u9e2d\u9650\u6d41\uff1a' + msg };
+    if (status >= 500) return { code: 'BLOCKED', message: '\u5149\u9e2d\u670d\u52a1\u4e0d\u53ef\u7528\uff1a' + msg };
+    return { code: 'NOT_FOUND', message: msg };
+  }
+
+  /** 调一次业务接口，成功返回 data（顶层或 data 节点） */
+  async function call(path, body) {
+    var res = await rq({
+      url: API + path,
+      method: 'POST',
+      headers: headersFor(),
+      body: JSON.stringify(body || {}),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res.body);
+    if (!json) throw { code: 'NOT_FOUND', message: '光鸭返回非 JSON（HTTP ' + res.status + '），可能被风控' };
+    var ok = json.success !== false && !json.error;
+    var code = String(json.code == null ? '' : json.code);
+    if (!ok || (code !== '' && code !== '0')) throw gyError(json, res.status);
+    return json.data && typeof json.data === 'object' ? json.data : json;
+  }
+
+  async function shareToken(sid, code) {
+    var d = await call('/userres/v1/get_share_access_token', { shareId: sid, code: code || '' });
+    var t = first(d.accessToken, d.access_token);
+    if (!t) throw { code: 'NOT_FOUND', message: '光鸭分享链接无效：没有返回分享访问令牌' };
+    return t;
+  }
+
+  async function shareTitle(sid) {
+    try {
+      var d = await call('/userres/v1/get_share_summary', { shareId: sid });
+      return first(d.title, d.shareName);
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function listOf(data) {
+    var keys = ['list', 'items', 'files', 'records', 'content'];
+    for (var i = 0; i < keys.length; i++) if (Array.isArray(data[keys[i]])) return data[keys[i]];
+    return [];
+  }
+
+  function isDirOf(it) {
+    var resType = String(it.resType == null ? '' : it.resType);
+    if (resType === '2') return true;
+    if (resType === '1') return false;
+    if (it.isDir === true || it.isdir === true || it.dir === true || it.isFolder === true || it.folder === true) return true;
+    if (first(it.dirName)) return true;
+    var t = String(it.type || '').toLowerCase();
+    if (t === 'folder' || t === 'dir' || t === 'directory' || t === '0') return true;
+    var ft = String(it.fileType || '').toLowerCase();
+    if (ft === 'folder' || ft === 'dir' || ft === 'directory' || ft === '0') return true;
+    return false;
+  }
+
+  function mapFile(it) {
+    var name = first(it.fileName, it.name, it.filename, it.dirName, it.title);
+    // fileSize 可能是字符串也可能是数字（同一接口不同版本），统一按数字取
+    var sizeRaw = it.fileSize != null ? it.fileSize : (it.size != null ? it.size : it.file_size);
+    var size = Number(sizeRaw);
+    return {
+      fid: first(it.fileId, it.file_id, it.id, it.resId, it.resourceId) || (it.fileId != null ? String(it.fileId) : ''),
+      name: name,
+      size: isFinite(size) && size > 0 ? size : 0,
+      isDir: isDirOf(it)
+    };
+  }
+
+  async function listFiles(access, parentId) {
+    var all = [];
+    var seen = {};
+    var cursor = '';
+    var page = 0;
+    while (page < MAX_PAGES) {
+      var body = {
+        parentId: parentId || '',
+        pageSize: PAGE_SIZE,
+        orderBy: 0,
+        sortType: 0,
+        accessToken: access
+      };
+      if (cursor) body.cursor = /^\d+$/.test(cursor) ? Number(cursor) : cursor;
+      var data = await call('/userres/v1/get_share_page_files_list', body);
+      var list = listOf(data);
+      var added = 0;
+      for (var i = 0; i < list.length; i++) {
+        var f = mapFile(list[i] || {});
+        if (!f.fid || seen[f.fid]) continue;
+        seen[f.fid] = 1;
+        all.push(f);
+        added++;
+      }
+      if (!list.length) break;
+      var next = first(data.cursor);
+      var hasMore;
+      if (Object.prototype.hasOwnProperty.call(data, 'hasMore')) {
+        hasMore = !!data.hasMore;
+      } else if (Object.prototype.hasOwnProperty.call(data, 'total')) {
+        var total = Number(data.total || 0);
+        var offset = next && /^\d+$/.test(next) ? Number(next) : all.length;
+        hasMore = total > 0 && offset < total;
+      } else {
+        hasMore = list.length >= PAGE_SIZE && !!next;
+      }
+      if (!hasMore || !next) break;
+      cursor = next;
+      page++;
+      if (!added) break;
+    }
+    return all;
+  }
+
+  async function shareDownload(fid, access) {
+    var body = { fileId: fid, accessToken: access };
+    var res = await rq({
+      url: API + '/userres/v1/get_share_download_url',
+      method: 'POST',
+      headers: headersFor(),
+      body: JSON.stringify(body),
+      as: 'text',
+      timeoutSec: 25
+    });
+    var json = parseJson(res.body);
+    if (!json) throw { code: 'NOT_FOUND', message: '光鸭返回非 JSON（HTTP ' + res.status + '）' };
+    var code = String(json.code == null ? '' : json.code);
+    if (code === '207') {
+      throw {
+        code: 'NEED_LOGIN',
+        message: '\u5149\u9e2d\u5206\u4eab\u8005\u672a\u5f00\u542f\u514d\u767b\u5f55\u4e0b\u8f7d\uff08\u4e1a\u52a1\u7801 207\uff09\uff1a\u9700\u767b\u5f55\u540e\u8f6c\u5b58\u5230\u4e2a\u4eba\u76d8\u518d\u53d6\u94fe\uff1b\u63d2\u4ef6\u4e0d\u505a\u8f6c\u5b58\uff0c\u8bf7\u5728 YunX \u91cc\u7528\u767b\u5f55\u6001\u4e0b\u8f7d'
+      };
+    }
+    if (code !== '' && code !== '0') throw gyError(json, res.status);
+    var d = json.data && typeof json.data === 'object' ? json.data : json;
+    var url = first(d.signedURL, d.signedUrl, d.downloadUrl, d.download_url, d.url, d.cdnUrl);
+    if (!url) throw { code: 'NOT_FOUND', message: '光鸭没有返回有效下载地址' };
+    var size = Number(first(d.size));
+    return {
+      url: url,
+      filename: first(d.fileName, d.name),
+      size: isFinite(size) ? size : 0
+    };
+  }
+})();
+</script>
