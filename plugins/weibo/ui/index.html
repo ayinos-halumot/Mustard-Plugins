@@ -75,6 +75,15 @@
   var UA = 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36';
   var IMG_REF = { 'Referer': 'https://weibo.com/', 'User-Agent': UA };
 
+  /** 微博直链常写成 //f.video.weibocdn.com/... 或 http://，统一补成 https */
+  function normCdn(u) {
+    if (!u || typeof u !== 'string') return '';
+    var x = u.replace(/\\\//g, '/').replace(/&amp;/g, '&');
+    if (x.indexOf('//') === 0) return 'https:' + x;
+    if (/^http:\/\//i.test(x)) return 'https://' + x.slice(7);
+    return x;
+  }
+
   /* ───────────────────── 图床档位 ───────────────────── */
   // 同一 pid 换档位只改路径里那一段；档位名不代表画质，真实排序见文件头实测注释
   var SPEC_RE = /\/(orj1080|orj360|mw2000|large|bmiddle|thumbnail|thumb150|square|wap\d+)\//;
@@ -229,8 +238,26 @@
     var pi = d.page_info || {};
     var mi = pi.media_info || {};
     var urls = pi.urls || {};
-    // 按画质优先顺序排列候选：hd 流 → 720p → hd mp4 → 265 → sd → ld
+    // playback_list：新版接口把多码率放在这里（meta.label = 「高清 1080P」这类），优先按 label 取最高
+    var pl = mi.playback_list || pi.playback_list || [];
+    var best = null, bestRank = -1;
+    if (Array.isArray(pl)) {
+      for (var k = 0; k < pl.length; k++) {
+        var it = pl[k] || {};
+        var u0 = it.url || it.play_url || (it.play_info && it.play_info.url);
+        if (!u0) continue;
+        var lab = String((it.meta && it.meta.label) || it.label || '');
+        var rank = /1080/i.test(lab) ? 3 : /720/i.test(lab) ? 2 : /480/i.test(lab) ? 1 : 0;
+        if (rank > bestRank) { bestRank = rank; best = { url: u0, quality: lab || ('档位 ' + rank) }; }
+      }
+    }
+    if (best) return best;
+    // 按画质优先顺序排列候选：1080p → hd 流 → 720p → hd mp4 → 265 → sd → ld
     var cands = [
+      { u: mi.mp4_1080p_mp4, q: '1080p' },
+      { u: urls.mp4_1080p_mp4, q: '1080p' },
+      { u: mi.mp4_1080p, q: '1080p' },
+      { u: urls.mp4_1080p, q: '1080p' },
       { u: mi.stream_url_hd, q: 'hd' },
       { u: mi.mp4_720p_mp4, q: '720p' },
       { u: mi.mp4_hd_mp4, q: 'hd' },
@@ -266,25 +293,93 @@
       if (sm) target = 'https://m.weibo.cn/status/' + sm[1];
     }
 
-    /* ② 视频页 / tv 页：没有 status JSON，直接从页面里捞 mp4 */
+    /* ② 视频页 / tv 页：走组件接口（urls 是「码率 → 直链」，第一条最高；拿不到再退回页面捞） */
     if (/video\.weibo\.com|h5\.video\.weibo\.com/.test(target)) {
+      var fidm = /[?&]fid=(?:\d+%3A|\d+:)?(\d{10,})/i.exec(target) ||
+        /\/show\/(\d{10,})/.exec(target) ||
+        /[?&]fid=(\d{10,})/i.exec(target);
+      var oid = fidm ? fidm[1] : '';
+      if (oid) {
+        var comp = await mustard.request({
+          url: 'https://h5.video.weibo.com/api/component?page=/show/' + oid,
+          method: 'POST',
+          as: 'text',
+          timeoutSec: 20,
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Referer': 'https://h5.video.weibo.com/show/' + oid,
+            'User-Agent': UA
+          },
+          body: 'data=' + encodeURIComponent(JSON.stringify({ Component_Play_Playinfo: { oid: oid } }))
+        });
+        if (comp.status === 403 || comp.status === 418 || comp.status === 429) {
+          fail('BLOCKED', '微博视频接口风控拦截（HTTP ' + comp.status + '），稍后再试'); return;
+        }
+        var cj = null;
+        try { cj = JSON.parse(comp.body); } catch (e) { cj = null; }
+        var info = cj && cj.data && cj.data.Component_Play_Playinfo;
+        if (info) {
+          var vlist = [];
+          var uo = info.urls || {};
+          // 常见键名：「高清 1080P」「高清 720P」「标清 480P」；也兼容纯 mp4_1080p 这类
+          var rankOf = function (k) {
+            var t = String(k);
+            if (/1080/i.test(t)) return 3;
+            if (/720/i.test(t)) return 2;
+            if (/480/i.test(t)) return 1;
+            return 0;
+          };
+          var keys = Object.keys(uo).sort(function (a, b) { return rankOf(b) - rankOf(a); });
+          for (var ki = 0; ki < keys.length; ki++) {
+            var uu = uo[keys[ki]];
+            if (uu && typeof uu === 'string') vlist.push({ u: uu, q: keys[ki] });
+          }
+          if (!vlist.length && info.stream_url) vlist.push({ u: info.stream_url, q: '默认档' });
+          if (vlist.length) {
+            var vt = info.title || '微博视频';
+            finish({
+              ok: true,
+              title: vt,
+              cover: normCdn(info.cover_image),
+              meta: {
+                platform: 'weibo', title: vt,
+                author: (info.reward && info.reward.user && info.reward.user.name) || '',
+                authorId: (info.reward && info.reward.user && info.reward.user.id) || '',
+                timestamp: 0, quality: vlist[0].q
+              },
+              media: vlist.map(function (x, ii) {
+                return {
+                  url: normCdn(x.u), kind: 'video', quality: x.q,
+                  index: ii + 1, total: vlist.length,
+                  name: 'weibo_' + (ii + 1) + '.mp4',
+                  headers: { 'Referer': 'https://h5.video.weibo.com/', 'User-Agent': UA }
+                };
+              }),
+              folder: vt,
+              notice: '共 ' + vlist.length + ' 档码率，已按画质从高到低排列（第一条为原画）'
+            });
+            return;
+          }
+          fail('NOT_FOUND', '视频接口没有返回可用直链（可能已删除或仅登录可见）'); return;
+        }
+      }
+      // 兜底：页面里捞（SPA 常见无直链，捞不到就报错）
       var page = await mustard.request({ url: target, as: 'text', headers: { 'User-Agent': UA }, timeoutSec: 20 });
       var pb = page.body || '';
       var mp4s = (pb.match(/https?:(?:\\?\/){2}[^"'\s\\]+\.mp4[^"'\s\\]*/g) || []);
       var m3u8 = (pb.match(/https?:(?:\\?\/){2}[^"'\s\\]+\.m3u8[^"'\s\\]*/g) || []);
       var list = mp4s.concat(m3u8).map(function (x) {
         return x.replace(/\\\//g, '/').replace(/&amp;/g, '&');
-      }).filter(function (x, i, a) { return a.indexOf(x) === i; });
-      if (!list.length) { fail('UNSUPPORTED', '这个视频页没找到直链（可能需要登录）'); return; }
+      }).filter(function (x, ii, a) { return a.indexOf(x) === ii; });
+      if (!list.length) { fail('UNSUPPORTED', '这个视频页没找到直链（SPA 页面需走组件接口，当前 fid 也没解析出来）'); return; }
       var t0 = ((pb.match(/<title>([\s\S]*?)<\/title>/i) || [])[1] || '微博视频').replace(/\s+/g, ' ').trim();
       finish({
-        ok: true,
-        title: t0,
+        ok: true, title: t0,
         meta: { platform: 'weibo', title: t0, author: '', authorId: '', timestamp: 0, quality: 'hd' },
-        media: list.map(function (x, i) {
+        media: list.map(function (x, ii) {
           return {
             url: x, kind: 'video', isHls: /\.m3u8/.test(x), quality: /\.m3u8/.test(x) ? 'hls' : 'mp4',
-            index: i + 1, total: list.length, headers: IMG_REF
+            index: ii + 1, total: list.length, headers: IMG_REF
           };
         }),
         folder: t0,
@@ -374,19 +469,54 @@
       media.push(item);
     }
 
-    /* ⑥ 视频 */
-    var v = pickVideo(d);
+    /* ⑥ 视频：优先用 page_id 调组件接口拿多档（含 1080P 原画），失败才退回页面字段 */
     var poster = '';
     if (d.page_pic) poster = d.page_pic.url || (d.page_pic.pid ? 'https://wx1.sinaimg.cn/large/' + d.page_pic.pid + '.jpg' : '');
-    if (v) {
-      media.push({
-        url: v.url,
-        kind: 'video',
-        quality: v.quality,
-        thumbnail: poster,
-        isHls: /\.m3u8/.test(v.url),
-        headers: IMG_REF
-      });
+    var pi2 = d.page_info || {};
+    var oidCand = pi2.page_id || pi2.object_id ||
+      (pi2.media_info && (pi2.media_info.object_id || pi2.media_info.page_id)) ||
+      (d.page_info && d.page_info.content2) || '';
+    var gotComp = false;
+    if (oidCand && /^\d{10,}$/.test(String(oidCand))) {
+      var oid = String(oidCand);
+      try {
+        var comp = await mustard.request({
+          url: 'https://h5.video.weibo.com/api/component?page=/show/' + oid,
+          method: 'POST', as: 'text', timeoutSec: 15,
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Referer': 'https://h5.video.weibo.com/show/' + oid,
+            'User-Agent': UA
+          },
+          body: 'data=' + encodeURIComponent(JSON.stringify({ Component_Play_Playinfo: { oid: oid } }))
+        });
+        var cj2 = null; try { cj2 = JSON.parse(comp.body); } catch (e2) { cj2 = null; }
+        var info2 = cj2 && cj2.data && cj2.data.Component_Play_Playinfo;
+        var uo2 = (info2 && info2.urls) || {};
+        var rankOf2 = function (k) {
+          var t = String(k);
+          return /1080/i.test(t) ? 3 : /720/i.test(t) ? 2 : /480/i.test(t) ? 1 : 0;
+        };
+        var ks2 = Object.keys(uo2).sort(function (a, b) { return rankOf2(b) - rankOf2(a); });
+        for (var qi = 0; qi < ks2.length; qi++) {
+          var uu2 = uo2[ks2[qi]];
+          if (!uu2) continue;
+          media.push({
+            url: normCdn(uu2), kind: 'video', quality: ks2[qi],
+            thumbnail: poster, isHls: false, headers: IMG_REF
+          });
+          gotComp = true;
+        }
+      } catch (e3) { gotComp = false; }
+    }
+    if (!gotComp) {
+      var v = pickVideo(d);
+      if (v) {
+        media.push({
+          url: normCdn(v.url), kind: 'video', quality: v.quality,
+          thumbnail: poster, isHls: /\.m3u8/.test(v.url), headers: IMG_REF
+        });
+      }
     }
 
     if (!media.length && skippedDegraded) {

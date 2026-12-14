@@ -1,11 +1,11 @@
 {
   "id": "weibo",
   "name": "微博",
-  "version": 5,
+  "version": 6,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "微博：逐张按真实字节数探测 original/large/orj1080/mw2000 取最大可用原图（orj1080 实测比 original 小 4 倍，不再优先）、视频多字段兜底、视频页兜底捞 mp4",
+  "description": "微博：视频页改用组件接口拿多档码率（1080P 原画优先）；正文视频有 page_id 时同样走组件接口取最高档；图片逐张按真实字节数取最大原图",
   "author": "Mustard",
   "match": [
     "^https?://(m\\.|www\\.)?weibo\\.(com|cn)/",
