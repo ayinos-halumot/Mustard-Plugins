@@ -319,6 +319,37 @@
 
   /* ───────────────────────────── 主流程 ───────────────────────────── */
 
+  /**
+   * 尽力把**登录账号**的昵称同步进账号 extra（失败静默，不影响解析）。
+   *
+   * 小红书没有可直连的「我是谁」接口（原版注释里 /user/me 被网关拦），
+   * 只能读登录态页面的 window.__INITIAL_STATE__.user；宿主 v23 起 webviewEval 支持注入 cookie。
+   * 只在 extra 里还没有 nickname 时跑一次。
+   */
+  async function syncAccountNickname() {
+    try {
+      var sess = await mustard.session();
+      var extra = {};
+      try { extra = JSON.parse((sess && sess.extra) || '{}'); } catch (e0) { extra = {}; }
+      if (extra && (extra.nickname || extra.nickName)) return;
+      if (!mustard.webviewEval) return;
+      var r = await mustard.webviewEval({
+        url: 'https://www.xiaohongshu.com/explore',
+        cookie: (sess && sess.cookie) || '',
+        timeoutSec: 25,
+        script: 'JSON.stringify((window.__INITIAL_STATE__ && (window.__INITIAL_STATE__.user || window.__INITIAL_STATE__.userInfo)) || null)'
+      });
+      if (!r || !r.ok || !r.value) return;
+      var u = null;
+      try { u = JSON.parse(r.value); } catch (e1) { u = null; }
+      if (!u) return;
+      var name = u.nickName || u.nickname || u.userName || u.name || '';
+      var redId = u.redId || u.red_id || '';
+      if (!name) return;
+      await mustard.session.save({ extra: { nickname: name, redId: redId }, merge: true });
+    } catch (e) { /* 拿不到不影响解析 */ }
+  }
+
   var target = arg('url');
   if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
 
@@ -493,6 +524,7 @@
     if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');
     if (!videoQuality && vid) notices.push('视频块存在但没解析出直链');
 
+    await syncAccountNickname();
     finish({
       ok: true,
       title: title,

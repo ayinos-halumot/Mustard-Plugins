@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-14T08:50:20.869Z",
+  "generatedAt": "2026-12-14T10:06:13.624Z",
   "plugins": [
     {
       "id": "acfun",
@@ -203,13 +203,13 @@
     {
       "id": "xiaohongshu",
       "name": "小红书",
-      "version": 8,
+      "version": 9,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
-      "desc": "小红书：原图按 fileId/「丢前两段路径」拼 sns-img 地址（之前只取最后一段导致全部 404 降级）；图片/实况/视频统一 http→https；档位优先 H5_DTL(1080)；短链用 iPhone UA 取页",
-      "sha256": "93cb896c2980cd2927c16a9e81bc43f9a39bdad2d312fa46e6b741313f86f5ba",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v8.mustard"
+      "desc": "小红书：原图按 fileId/丢前两段路径拼 sns-img（v8）；v9 起解析成功后用 webviewEval 读登录账号昵称并写入 extra.nickname（需宿主支持 eval+cookie 注入）",
+      "sha256": "2730e1c0e9a2afe2f76dda906e31f1833dbb6884135e76dc42081c369a99beea",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v9.mustard"
     },
     {
       "id": "xunlei",
