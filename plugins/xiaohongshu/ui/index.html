@@ -229,11 +229,35 @@
 
   /* ───────────── 去水印原图 ───────────── */
 
-  /** 图片 ID = 路径最后一段（去掉 ! 后缀与 query）；sns-img-bd 直接按 ID 取原图 */
-  function imageIdOf(u) {
-    var path = String(u || '').split('?')[0].split('#')[0];
-    var seg = path.substring(path.lastIndexOf('/') + 1).split('!')[0];
-    return /^[0-9a-zA-Z]{20,}$/.test(seg) ? seg : '';
+  /** 图片地址统一补 https（小红书页面里给的是 http，宿主禁明文会直接拦下载/预览） */
+  function normHttps(u) {
+    if (!u || typeof u !== 'string') return '';
+    var x = u.replace(/\\\//g, '/').replace(/&amp;/g, '&').trim();
+    if (x.indexOf('//') === 0) return 'https:' + x;
+    if (/^http:\/\//i.test(x)) return 'https://' + x.slice(7);
+    return x;
+  }
+
+  /**
+   * 原图的**路径**（不是最后一段）。
+   *
+   * ★ 2026-12-14 实测修正：原版 XhsParser.watermarkFreeOrRaw 是「丢掉 scheme/host 之后的前两段
+   *   （时间桶 + 散列），其余全留」——所以 notes_pre_post/<ID> 里的目录段必须保留。
+   *   之前这里只取最后一段，拼出 sns-img-bd.xhscdn.com/<ID> 一律 404，全部降级成压缩档。
+   *   页面 imageList[] 里还直接给了 fileId（形如 notes_pre_post/<ID>），优先用它。
+   */
+  function imagePathOf(u, fileId) {
+    var fid = String(fileId || '')
+      .replace(/\\u002F/gi, '/')
+      .replace(/\\\//g, '/')
+      .trim();
+    if (/^[0-9a-zA-Z_-]+\/[0-9a-zA-Z]{20,}/.test(fid)) return fid;
+    var path = String(u || '').split('?')[0].split('#')[0].replace(/^https?:\/\//i, '');
+    var segs = path.split('/');
+    // segs[0] = host，segs[1] = 时间桶，segs[2] = 散列；其余才是图片路径
+    if (segs.length < 4) return '';
+    var rest = segs.slice(3).join('/').split('!')[0];
+    return /^[0-9a-zA-Z_-]+\/[0-9a-zA-Z]{20,}/.test(rest) ? rest : '';
   }
 
   async function headOk(u) {
@@ -254,9 +278,9 @@
   var imgHost = '';
   var imgHostFails = 0;
   /** 返回 {url} 命中 / {unknown:true} 探测不可用或超预算 / {} 这张图没有原图 */
-  async function originalImageUrl(id) {
+  async function originalImageUrl(path) {
     if (imgHost) {
-      var u0 = imgHost + '/' + id;
+      var u0 = imgHost + '/' + path;
       var ok0 = await headOk(u0);
       if (ok0 === true) { imgHostFails = 0; return { url: u0 }; }
       if (ok0 === null) return { unknown: true };
@@ -266,7 +290,7 @@
     }
     for (var i = 0; i < IMG_CDNS.length; i++) {
       if (outOfBudget()) return { unknown: true };
-      var u = IMG_CDNS[i] + '/' + id;
+      var u = IMG_CDNS[i] + '/' + path;
       var ok = await headOk(u);
       if (ok === true) { imgHost = IMG_CDNS[i]; imgHostFails = 0; return { url: u }; }
       if (ok === null) return { unknown: true };   // 探测不可用，交给调用方按页面地址取
@@ -282,8 +306,13 @@
       var it = list[i] || {};
       var u = it.url || it.urlDefault || '';
       if (!u) continue;
+      var scene = String(it.imageScene || '');
       var w = Number(it.width) || 0;
-      if (!best || w > best.w) best = { url: u, w: w, scene: it.imageScene || '' };
+      // H5_DTL 是固定 1080 的 jpg（!h5_1080jpg）；H5_PRV 是 !style_ 的水印预览档，优先级最低
+      var rank = scene === 'H5_DTL' ? 3 : (scene === 'H5_PRV' ? 1 : 2);
+      if (!best || rank > best.rank || (rank === best.rank && w > best.w)) {
+        best = { url: u, w: w, scene: scene, rank: rank };
+      }
     }
     return best;
   }
@@ -387,10 +416,10 @@
 
       var url = u, quality = '默认档';
       if (outOfBudget()) budgetHit = true;
-      var id = imageIdOf(u) || String(im.traceId || im.trace_id || '');
+      var origPath = imagePathOf(u, im.fileId || im.file_id || '');
       // 按图独立判定：某张图原图 404 只降级这张，后面的图继续探（可用线路缓存在 imgHost）
-      if (!budgetHit && id && /^[0-9a-zA-Z]{20,}$/.test(id)) {
-        var orig = await originalImageUrl(id);
+      if (!budgetHit && origPath) {
+        var orig = await originalImageUrl(origPath);
         if (orig.url) {
           url = orig.url;
           quality = '原图';
@@ -401,13 +430,14 @@
       }
       if (quality !== '原图') degradedCount++;
 
+      url = normHttps(url);
       var item = { url: url, kind: 'image', quality: quality, index: i + 1, total: images.length, headers: headersMedia() };
 
       // 实况照片：livePhoto 为 true 且有配套 stream 时取它的最高档
       var live = im.livePhoto;
       if (live && live !== 'false' && im.stream) {
         var lp = pickStream(im.stream);
-        if (lp) item.motionUrl = lp.url;
+        if (lp) item.motionUrl = normHttps(lp.url);
       } else if (typeof live === 'string' && /^https?:/.test(live)) {
         item.motionUrl = live;
       }

@@ -1,11 +1,11 @@
 {
   "id": "xiaohongshu",
   "name": "小红书",
-  "version": 7,
+  "version": 8,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "小红书：短链(xhslink)改用 iPhone UA 取页（桌面 UA 会 302 到登录页，导致图文解析失败）；图集取 sns-img 原图、视频优先 originVideoKey；v5 起显式读 session().cookie",
+  "description": "小红书：原图按 fileId/「丢前两段路径」拼 sns-img 地址（之前只取最后一段导致全部 404 降级）；图片/实况/视频统一 http→https；档位优先 H5_DTL(1080)；短链用 iPhone UA 取页",
   "author": "Mustard",
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "match": [
