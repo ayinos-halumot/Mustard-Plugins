@@ -298,6 +298,8 @@
     /* ① 短链 → 真实链接（宿主自动跟随 302，最终地址从页面内容里认） */
     var m = /\/video\/(BV[0-9A-Za-z]{10})/i.exec(target) || /(BV[0-9A-Za-z]{10})/i.exec(target);
     var av = /\/video\/av(\d+)/i.exec(target);
+    /* ①.5 动态图文（opus）：/opus/<id> 直接可用；b23/bili2233 短链先从落地页里认领 */
+    var opusId = (/\/opus\/(\d{15,})/i.exec(target) || [])[1] || '';
     if (!m && !av && /(b23\.tv|bili2233\.cn)/i.test(target)) {
       var r0 = await mustard.request({ url: target, as: 'text', headers: HDR, timeoutSec: 15 });
       var body0 = r0.body || '';
@@ -305,8 +307,97 @@
       var a0 = /\/video\/av(\d+)/i.exec(body0);
       if (m0) { m = m0; av = null; }
       else if (a0) { av = a0; m = null; }
+      else if (!opusId) {
+        opusId = (/\/opus\/(\d{15,})/i.exec(body0) || [])[1] || (/\b(\d{19})\b/.exec(body0) || [])[1] || '';
+      }
     }
-    if (!m && !av) { fail('PARSE_FAILED', '识别不出视频号（支持 /video/BV…、/video/av…、b23.tv 短链）'); return; }
+    if (opusId) {
+      var od = await mustard.request({
+        url: 'https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/detail?id=' + opusId,
+        as: 'text', timeoutSec: 20,
+        headers: {
+          'User-Agent': HDR['User-Agent'],
+          'Referer': 'https://www.bilibili.com/opus/' + opusId,
+          'Accept': 'application/json, text/plain, */*'
+        }
+      });
+      var oj = null;
+      try { oj = JSON.parse(od.body); } catch (e) { oj = null; }
+      if (od.status === 412) { fail('BLOCKED', 'B 站风控（HTTP 412）：当前网络被限流，换网络或登录后再试'); return; }
+      if (!oj || oj.code !== 0 || !oj.data || !oj.data.item) {
+        fail(od.status === 404 ? 'REMOVED' : 'NOT_FOUND', '动态取不到（code=' + (oj && oj.code) + '）：可能已删除或仅登录可见');
+        return;
+      }
+      var oit = oj.data.item;
+      var oAuthor = null, oTitle = '', oText = '';
+      var oMods = oit.modules || {};
+      for (var ok in oMods) {
+        if (!Object.prototype.hasOwnProperty.call(oMods, ok)) continue;
+        var om = oMods[ok] || {};
+        if (!oAuthor && om.module_author) oAuthor = om.module_author;
+        if (!oTitle && om.module_title && om.module_title.text) oTitle = om.module_title.text;
+        if (!oText && om.module_content && om.module_content.opus && om.module_content.opus.summary) {
+          oText = om.module_content.opus.summary.text || '';
+        }
+      }
+      if (!oTitle && oit.basic && oit.basic.title) oTitle = String(oit.basic.title).replace(/\s*-\s*哔哩哔哩\s*$/, '');
+      var oPics = [], oVids = [];
+      (function walkOpus(o) {
+        if (!o || typeof o !== 'object') return;
+        if (Array.isArray(o.pics)) {
+          for (var pi2 = 0; pi2 < o.pics.length; pi2++) oPics.push(o.pics[pi2]);
+        }
+        if (o.video && typeof o.video === 'object') oVids.push(o.video);
+        for (var ok2 in o) {
+          if (Object.prototype.hasOwnProperty.call(o, ok2)) walkOpus(o[ok2]);
+        }
+      })(oit);
+
+      var oMedia = [];
+      for (var ip = 0; ip < oPics.length; ip++) {
+        var picIt = oPics[ip] || {};
+        var pu = String(picIt.url || picIt.img_src || '');
+        if (!pu) continue;
+        pu = pu.replace(/^http:\/\//i, 'https://');
+        var item2 = { url: pu, kind: 'image', quality: '原图', index: oMedia.length + 1, headers: HDR };
+        if (picIt.live_url) item2.motionUrl = String(picIt.live_url).replace(/^http:\/\//i, 'https://');
+        oMedia.push(item2);
+        if (oMedia.length >= 40) break;
+      }
+      for (var iv = 0; iv < oVids.length; iv++) {
+        var ov = oVids[iv] || {};
+        var vu = String(ov.url || ov.baseUrl || ov.base_url || (ov.play_url) || '');
+        if (!vu) continue;
+        vu = vu.replace(/^http:\/\//i, 'https://');
+        oMedia.push({
+          url: vu, kind: 'video', quality: ov.width && ov.height ? (ov.width + '×' + ov.height) : '动态视频',
+          index: oMedia.length + 1, headers: HDR
+        });
+      }
+      if (!oMedia.length) { fail('UNSUPPORTED', '这条动态没有可下载的图片或视频（可能是纯文字动态）'); return; }
+      var oTotal = oMedia.length;
+      oMedia.forEach(function (x, i2) { x.index = i2 + 1; x.total = oTotal; });
+      finish({
+        ok: true,
+        title: oTitle || ('bilibili 动态 ' + opusId),
+        cover: oMedia[0].thumbnail || oMedia[0].url,
+        meta: {
+          platform: 'bilibili',
+          title: oTitle || ('bilibili 动态 ' + opusId),
+          author: (oAuthor && oAuthor.name) || '',
+          authorId: String((oAuthor && oAuthor.mid) || ''),
+          avatar: (oAuthor && oAuthor.face) || '',
+          text: oText || '',
+          timestamp: 0,
+          quality: oMedia[0].quality || ''
+        },
+        media: oMedia,
+        folder: oTitle || ('bilibili 动态 ' + opusId),
+        notice: '动态图文：图片取原图，实况图（live_url）已附带动图地址'
+      });
+      return;
+    }
+    if (!m && !av) { fail('PARSE_FAILED', '识别不出内容（支持 /video/BV…、/opus/<id> 图文动态、b23.tv / bili2233.cn 短链）'); return; }
 
     var v = m ? { value: m[1], isAid: false } : { value: av[1], isAid: true };
 

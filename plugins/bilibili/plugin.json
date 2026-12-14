@@ -1,16 +1,17 @@
 {
   "id": "bilibili",
   "name": "哔哩哔哩",
-  "version": 3,
+  "version": 4,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "B 站视频：wbi 签名取 DASH 最高画质（qn=120 → 64 降级），分轨时附音频轨供宿主合轨",
+  "description": "B 站：视频 wbi 签名取 DASH 最高画质（未登录 720P、登录 1080P，分轨自动合轨）；新增图文动态（opus）解析，b23.tv / bili2233.cn 短链自动识别，图片取原图、实况图带 motionUrl",
   "author": "Mustard",
   "match": [
     "^https?://(www\\.|m\\.)?bilibili\\.com/video/",
     "^https?://b23\\.tv/",
-    "^https?://bili2233\\.cn/"
+    "^https?://bili2233\\.cn/",
+    "^https?://([a-z0-9-]+\\\\.)?bilibili\\\\.com/opus/"
   ],
   "permissions": [
     "request:*.bilibili.com",
@@ -33,9 +34,13 @@
     "title": "哔哩哔哩登录",
     "web": {
       "url": "https://passport.bilibili.com/login",
-      "requiredCookies": ["SESSDATA"]
+      "requiredCookies": [
+        "SESSDATA"
+      ]
     },
-    "cookieDomains": ["bilibili.com"]
+    "cookieDomains": [
+      "bilibili.com"
+    ]
   },
   "settings": [
     {
@@ -51,13 +56,34 @@
       "default": "120",
       "describe": "playurl 的 qn 上限（默认 120 = 原口径）。服务端只会给当前账号能拿到的档，未登录通常降到 480P",
       "options": [
-        { "value": "120", "label": "4K（qn=120，默认）" },
-        { "value": "116", "label": "1080P60（qn=116）" },
-        { "value": "112", "label": "1080P+（qn=112）" },
-        { "value": "80", "label": "1080P（qn=80）" },
-        { "value": "74", "label": "720P60（qn=74）" },
-        { "value": "64", "label": "720P（qn=64）" },
-        { "value": "32", "label": "480P（qn=32）" }
+        {
+          "value": "120",
+          "label": "4K（qn=120，默认）"
+        },
+        {
+          "value": "116",
+          "label": "1080P60（qn=116）"
+        },
+        {
+          "value": "112",
+          "label": "1080P+（qn=112）"
+        },
+        {
+          "value": "80",
+          "label": "1080P（qn=80）"
+        },
+        {
+          "value": "74",
+          "label": "720P60（qn=74）"
+        },
+        {
+          "value": "64",
+          "label": "720P（qn=64）"
+        },
+        {
+          "value": "32",
+          "label": "480P（qn=32）"
+        }
       ]
     }
   ]
