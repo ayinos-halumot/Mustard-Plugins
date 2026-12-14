@@ -329,12 +329,13 @@
         return;
       }
       var oit = oj.data.item;
-      var oAuthor = null, oTitle = '', oText = '';
+      var oAuthor = null, oTitle = '', oText = '', oPubTs = 0;
       var oMods = oit.modules || {};
       for (var ok in oMods) {
         if (!Object.prototype.hasOwnProperty.call(oMods, ok)) continue;
         var om = oMods[ok] || {};
         if (!oAuthor && om.module_author) oAuthor = om.module_author;
+        if (!oPubTs && om.module_author && om.module_author.pub_ts) oPubTs = Number(om.module_author.pub_ts) || 0;
         if (!oTitle && om.module_title && om.module_title.text) oTitle = om.module_title.text;
         if (!oText && om.module_content && om.module_content.opus && om.module_content.opus.summary) {
           oText = om.module_content.opus.summary.text || '';
@@ -388,7 +389,7 @@
           authorId: String((oAuthor && oAuthor.mid) || ''),
           avatar: (oAuthor && oAuthor.face) || '',
           text: oText || '',
-          timestamp: 0,
+          timestamp: oPubTs || 0,
           quality: oMedia[0].quality || ''
         },
         media: oMedia,

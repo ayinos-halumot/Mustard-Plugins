@@ -345,7 +345,7 @@
                 platform: 'weibo', title: vt,
                 author: (info.reward && info.reward.user && info.reward.user.name) || '',
                 authorId: (info.reward && info.reward.user && info.reward.user.id) || '',
-                timestamp: 0, quality: vlist[0].q
+                timestamp: Number(info.real_date || 0) || 0, quality: vlist[0].q
               },
               media: vlist.map(function (x, ii) {
                 return {
