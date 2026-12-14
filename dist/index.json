@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-14T06:12:04.568Z",
+  "generatedAt": "2026-12-14T06:16:44.176Z",
   "plugins": [
     {
       "id": "acfun",
@@ -56,28 +56,6 @@
       "desc": "抖音：短链/长链识别后取 iesdouyin 分享页 SSR 的 window._ROUTER_DATA（先注册匿名 ttwid），视频走 aweme/v1/play 逐档探测（1080p/720p/540p/360p，按体积取最大、playwm→play 去水印），图文逐张取原图；无数据时换一枚 ttwid 重试一次",
       "sha256": "20efc5e9de9f85c6e73a7cad74f3400284aba4bb5279f67b010262ea635b8705",
       "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/douyin-v1.mustard"
-    },
-    {
-      "id": "example-drive",
-      "name": "示例网盘",
-      "version": 2,
-      "spec": "1.0",
-      "type": "drive",
-      "minApp": "2.0.0",
-      "desc": "最小网盘插件示例：实现 list（列文件）与 direct（取直链）两个动作",
-      "sha256": "5cdee0869ef47f6b459adb67f789a87d98beea332a7c797089b01dce0f487eb1",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/example-drive-v2.mustard"
-    },
-    {
-      "id": "example-media",
-      "name": "示例站点",
-      "version": 1,
-      "spec": "1.0",
-      "type": "media",
-      "minApp": "2.0.0",
-      "desc": "最小可用媒体插件示例：抓一页 HTML，把图片交回宿主",
-      "sha256": "ad4fad14d2e942b6974935a4b861accca56bfa90457814d49facf310ce0802a1",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/example-media-v1.mustard"
     },
     {
       "id": "guangya",
