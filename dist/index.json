@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-14T06:07:42.917Z",
+  "generatedAt": "2026-12-14T06:12:04.568Z",
   "plugins": [
     {
       "id": "acfun",
@@ -214,13 +214,13 @@
     {
       "id": "weibo",
       "name": "微博",
-      "version": 6,
+      "version": 7,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "微博：视频页改用组件接口拿多档码率（1080P 原画优先）；正文视频有 page_id 时同样走组件接口取最高档；图片逐张按真实字节数取最大原图",
-      "sha256": "9d5aabc3b8ceb12c1c3a973189d1a145c0978d59b20401bbdc2540272db3f987",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/weibo-v6.mustard"
+      "sha256": "fcc71174811ce10a1b1229a15901a0c2cd597fa5ecb67e5297d22d07ed626930",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/weibo-v7.mustard"
     },
     {
       "id": "xiaohongshu",

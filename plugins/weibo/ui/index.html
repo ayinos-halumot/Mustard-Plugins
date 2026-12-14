@@ -473,9 +473,10 @@
     var poster = '';
     if (d.page_pic) poster = d.page_pic.url || (d.page_pic.pid ? 'https://wx1.sinaimg.cn/large/' + d.page_pic.pid + '.jpg' : '');
     var pi2 = d.page_info || {};
-    var oidCand = pi2.page_id || pi2.object_id ||
-      (pi2.media_info && (pi2.media_info.object_id || pi2.media_info.page_id)) ||
-      (d.page_info && d.page_info.content2) || '';
+    // object_id 形如 1034:5375318974726212，冒号前是类型前缀，组件接口要的是后半段
+    var oidRaw = pi2.page_id || pi2.object_id ||
+      (pi2.media_info && (pi2.media_info.object_id || pi2.media_info.page_id)) || '';
+    var oidCand = String(oidRaw).replace(/^[^:]*:/, '').trim();
     var gotComp = false;
     if (oidCand && /^\d{10,}$/.test(String(oidCand))) {
       var oid = String(oidCand);
