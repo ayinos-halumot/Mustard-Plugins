@@ -111,7 +111,9 @@
    * /discovery/item/<id> 的 SSR 页面，HTML 里直接带 __INITIAL_STATE__，可就地解析。
    */
   function headersShort() {
-    return { 'User-Agent': UA_IPHONE, 'Accept-Language': 'zh-CN,zh;q=0.9' };
+    var h = { 'User-Agent': UA_IPHONE, 'Accept-Language': 'zh-CN,zh;q=0.9' };
+    if (sessionCookie) h['Cookie'] = sessionCookie;
+    return h;
   }
 
   /** discovery 形态的请求头（对齐 XhsParser.discoveryHeaders） */
@@ -369,8 +371,10 @@
 
     var stages = [];
     if (noteId) {
-      stages.push({ url: 'https://www.xiaohongshu.com/explore/' + noteId + query, headers: headersExplore() });
+      // 先走 iOS 的 discovery SSR 页（实测能带 __INITIAL_STATE__）；桌面 explore 放最后兜底
+      stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + noteId + query, headers: headersShort() });
       stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + noteId + query, headers: headersXhr() });
+      stages.push({ url: 'https://www.xiaohongshu.com/explore/' + noteId + query, headers: headersExplore() });
     } else {
       stages.push({ url: target, headers: headersShort() });
     }
@@ -400,8 +404,9 @@
       // 短链第一次没拿到笔记体：认出 noteId 后补打 explore / discovery 两条形态
       if (!noteId && idInHtml) {
         noteId = idInHtml;
-        stages.push({ url: 'https://www.xiaohongshu.com/explore/' + idInHtml + query, headers: headersExplore() });
+        stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + idInHtml + query, headers: headersShort() });
         stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + idInHtml + query, headers: headersXhr() });
+        stages.push({ url: 'https://www.xiaohongshu.com/explore/' + idInHtml + query, headers: headersExplore() });
       }
     }
 
@@ -427,7 +432,9 @@
 
     var title = String(note.title || note.desc || ('小红书 ' + (noteId || ''))).replace(/\s+/g, ' ').trim();
     if (title.length > 60) title = title.slice(0, 60);
-    var author = (note.user && note.user.nickname) || '';
+    // discovery 形态的字段是 nickName（大写 N），explore 是 nickname —— 两个都要认，
+    // 之前只读 nickname，导致 discovery 页解析出的作者名恒为空、下载文件名缺作者。
+    var author = (note.user && (note.user.nickName || note.user.nickname)) || '';
     var authorId = String((note.user && note.user.userId) || (note.user && note.user.user_id) || '');
     var time = note.time || note.lastUpdateTime || 0;
 
@@ -439,41 +446,51 @@
     var probeUnknown = false;
     var budgetHit = false;
 
-    for (var i = 0; i < images.length; i++) {
-      var im = images[i] || {};
-      var big = largestInfo(im);
-      var u = (big && big.url) || im.urlDefault || im.urlPre || im.url || '';
-      if (!u) continue;
+    // 并发探测原图（最多 4 张同时发 HEAD），结果按下标回填后再按原顺序进 media。
+    // 之前是逐张 await：9 张图 = 9 次串行 HEAD，每次 0.3~1s，解析明显慢。
+    var slots = new Array(images.length);
+    var imgCursor = 0;
+    async function imageWorker() {
+      while (true) {
+        var i = imgCursor++;
+        if (i >= images.length) return;
+        var im = images[i] || {};
+        var big = largestInfo(im);
+        var u = (big && big.url) || im.urlDefault || im.urlPre || im.url || '';
+        if (!u) { slots[i] = null; continue; }
 
-      var url = u, quality = '默认档';
-      if (outOfBudget()) budgetHit = true;
-      var origPath = imagePathOf(u, im.fileId || im.file_id || '');
-      // 按图独立判定：某张图原图 404 只降级这张，后面的图继续探（可用线路缓存在 imgHost）
-      if (!budgetHit && origPath) {
-        var orig = await originalImageUrl(origPath);
-        if (orig.url) {
-          url = orig.url;
-          quality = '原图';
-          origOkCount++;
-        } else {
-          if (orig.unknown) probeUnknown = true;
+        var url = u, quality = '默认档';
+        if (outOfBudget()) budgetHit = true;
+        var origPath = imagePathOf(u, im.fileId || im.file_id || '');
+        if (!budgetHit && origPath) {
+          var orig = await originalImageUrl(origPath);
+          if (orig.url) {
+            url = orig.url;
+            quality = '原图';
+            origOkCount++;
+          } else if (orig.unknown) {
+            probeUnknown = true;
+          }
         }
-      }
-      if (quality !== '原图') degradedCount++;
+        if (quality !== '原图') degradedCount++;
 
-      url = normHttps(url);
-      var item = { url: url, kind: 'image', quality: quality, index: i + 1, total: images.length, headers: headersMedia() };
+        url = normHttps(url);
+        var item = { url: url, kind: 'image', quality: quality, index: i + 1, total: images.length, headers: headersMedia() };
 
-      // 实况照片：livePhoto 为 true 且有配套 stream 时取它的最高档
-      var live = im.livePhoto;
-      if (live && live !== 'false' && im.stream) {
-        var lp = pickStream(im.stream);
-        if (lp) item.motionUrl = normHttps(lp.url);
-      } else if (typeof live === 'string' && /^https?:/.test(live)) {
-        item.motionUrl = live;
+        var live = im.livePhoto;
+        if (live && live !== 'false' && im.stream) {
+          var lp = pickStream(im.stream);
+          if (lp) item.motionUrl = normHttps(lp.url);
+        } else if (typeof live === 'string' && /^https?:/.test(live)) {
+          item.motionUrl = normHttps(live);
+        }
+        slots[i] = item;
       }
-      media.push(item);
     }
+    var workers = [];
+    for (var wi = 0; wi < Math.min(4, images.length); wi++) workers.push(imageWorker());
+    await Promise.all(workers);
+    for (var si = 0; si < slots.length; si++) if (slots[si]) media.push(slots[si]);
 
     /* ⑤ 视频：先看 originVideoKey（原视频、无水印），再按码率取最高档 */
     var vid = note.video || null;

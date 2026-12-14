@@ -1,11 +1,11 @@
 {
   "id": "xiaohongshu",
   "name": "小红书",
-  "version": 9,
+  "version": 10,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "小红书：原图按 fileId/丢前两段路径拼 sns-img（v8）；v9 起解析成功后用 webviewEval 读登录账号昵称并写入 extra.nickname（需宿主支持 eval+cookie 注入）",
+  "description": "小红书：作者名兼容 nickName/nickname（修复下载文件名缺作者）；图集原图探测并发 4 张；优先 iOS SSR 页取笔记（少走一次登录跳转）",
   "author": "Mustard",
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "match": [
