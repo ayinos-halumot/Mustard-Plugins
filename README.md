@@ -1,141 +1,106 @@
 # Mustard-Plugins · 芥子插件库
 
-芥子（Mustard）的**插件仓库**。宿主不含任何站点解析与网盘逻辑，全部能力来自这里的插件包。
+芥子（Mustard）的**官方插件仓库**。宿主 APK 不内置任何站点解析与网盘插件，全部能力来自这里的插件包，由用户在应用内按需安装。
 
 - 软件本体：<https://github.com/ayinos-halumot/Mustard>
-- 插件规范：见本体仓库 `docs/插件化改造方案.md`
+- 应用内默认索引：`https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/index.json`
+- 插件开发完整契约：[docs/插件开发指南.md](docs/插件开发指南.md)
+- 仓库 / AI 协作约定：[AGENTS.md](AGENTS.md)
 
-## 目录
+## 目录结构
 
 ```
-plugins/<id>/            每个插件一个目录
+plugins/<id>/            每个插件一个目录（目录名必须与 plugin.json 的 id 一致）
   ├── plugin.json        清单（必填）
-  ├── icon.png           图标（可选，512×512）
-  └── ui/index.html      解析逻辑（type = media / drive 时必填）
-dist/                    打包产物（.mustard + index.json）
+  ├── icon.png           图标（可选，缺省用首字母色块兜底）
+  ├── ui/index.html      解析入口（必填）
+  └── ui/login.html      自带登录页（可选，仅 login.mode = page 时）
+dist/                    打包产物（<id>-v<version>.mustard + index.json）
+docs/
+  ├── 插件开发指南.md      完整契约（字段 / 权限 / 桥 API / 登录 / 调试 / 踩坑）
+  └── 插件开发快速上手.md  最小示例与最短路径
 scripts/
+  ├── check.mjs          静态校验：node scripts/check.mjs
   ├── pack.mjs           打包：node scripts/pack.mjs <index.json 基地址>
-  └── check.mjs          校验：node scripts/check.mjs
+  └── icons.mjs          部分插件图标的生成脚本（可选）
 ```
 
-## 两类插件
+## 开发、校验与打包
 
-| 类型 | 作用 | 宿主提供 |
-|---|---|---|
-| `media` | 媒体解析：链接 → 媒体列表 | WebView 容器、HTTP 代理、下载内核 |
-| `drive` | 网盘：分享链接 → 文件列表/直链 | 登录 WebView、账号存储、下载内核 |
-
-## 最小媒体插件（`plugins/example-media/`）
-
-`plugin.json`：
-
-```json
-{
-  "id": "example-media",
-  "name": "示例站点",
-  "version": 1,
-  "spec": "1.0",
-  "type": "media",
-  "match": ["^https?://example\\.com/v/"],
-  "permissions": ["request:*.example.com", "download"],
-  "timeoutSec": 30
-}
-```
-
-`ui/index.html`：
-
-```html
-<script>
-(async function () {
-  var url = new URL(location.href).searchParams.get('url');
-  var r = await mustard.request({ url: url });
-  var html = r.body || '';
-
-  var title = (html.match(/<title>([\s\S]*?)<\/title>/) || [])[1] || '未命名';
-  var imgs = [...html.matchAll(/<img[^>]+src="([^"]+)"/g)].map(m => m[1]);
-
-  mustard.finish({
-    ok: imgs.length > 0,
-    title: title,
-    meta: { platform: 'example', title: title },
-    media: imgs.map(function (u, i) {
-      return { url: u, kind: 'image', index: i + 1, total: imgs.length };
-    })
-  });
-})();
-</script>
-```
-
-## 最小网盘插件（`plugins/example-drive/`）
-
-`plugin.json` 关键字段：
-
-```json
-{
-  "type": "drive",
-  "match": ["^https?://pan\\.example\\.com/s/"],
-  "permissions": ["request:*.example.com", "session", "login", "download"],
-  "login": {
-    "mode": "web",
-    "title": "示例网盘登录",
-    "web": {
-      "url": "https://pan.example.com/",
-      "requiredCookies": ["sid"]
-    },
-    "cookieDomains": ["example.com"]
-  },
-  "settings": [
-    { "key": "preferOriginal", "label": "优先原图", "type": "switch", "default": "true" }
-  ]
-}
-```
-
-`login` 新契约（老字段 `url` / `domains` / `ua` / `script` 仍兼容，`url` 作为 `web.url` 的回落）：
-
-- `web.url`：网页登录地址；`login.api` 非空时登录页才多出「账号登录」tab（接口没核实就不要填）
-- `web.requiredCookies`：**登录后才会下发**的 Cookie 名，全部出现才算登录完成；不确定就留空，走「离开登录页 + Cookie 有变化」的保守判定
-- `cookieDomains`：宿主按它去 `CookieManager` 抓整域 Cookie —— 漏了就是「假登录」（存了空 Cookie 还以为登上了）
-- `web.extract`：`{"token": "localStorage.getItem('xxx')"}`，登录态只存在 localStorage 的平台靠它补 token
-- `mode`：`generic`（默认）/ `web`（只网页 + Cookie）/ `cookie`（只手动填 Cookie）
-
-`settings` 的值由宿主存储，插件用 `mustard.setting(key)` 读（读不到时回落到清单里的 `default`）。
-只声明插件**真的会读**的项：用户在界面上能改、改了必须真的影响行为，否则就是装饰品。
-`type` 可选 `switch` / `select`（必须带 `options`）/ `input` / `button`。
-
-插件需实现两个动作（宿主按需调用，参数从 `?action=` 传入）：
-
-```js
-(async function () {
-  var q = new URL(location.href).searchParams;
-  var action = q.get('action');       // 'list' | 'direct'
-  var share = q.get('url');
-
-  if (action === 'list') {
-    var r = await mustard.request({ url: share });
-    mustard.finish({ ok: true, files: parseFiles(r.body) });
-  } else if (action === 'direct') {
-    var fid = q.get('fid');
-    var d = await mustard.request({ url: share + '?fid=' + fid });
-    mustard.finish({
-      ok: true,
-      url: JSON.parse(d.body).download_url,
-      headers: { 'Referer': 'https://pan.example.com/' }
-    });
-  }
-})();
-```
-
-## 打包与发布
+环境：Node.js（脚本只使用 Node 内置模块，无需 `npm install`）。所有命令都在本仓库根目录执行（脚本用 `process.cwd()` 定位 `plugins/`）。
 
 ```bash
+# 1. 静态校验
 node scripts/check.mjs
-node scripts/pack.mjs https://cdn.jsdelivr.net/gh/ayinos-halumot/Mustard-Plugins@main/dist
+
+# 2. 打包（基地址写 raw 直连地址，不要写 jsDelivr）
+node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist
 ```
 
-把 `dist/` 推到本仓库，把 `dist/index.json` 的地址填进应用「插件来源」，即可在应用内浏览安装。
+`check.mjs` 检查：清单必填项、`id` 与目录名一致、`type` 合法（`media` / `drive`）、`match` 正则、权限声明提示、文件数与单文件大小（≤ 40 个、单文件 ≤ 512KB）、`ui/index.html` 存在、内联 `<script>` 语法、`login.page` 存在、`settings` 的 key / type / `select.options`。有错误时退出码为 1。
+
+`pack.mjs` 会：把每个 `plugins/<id>/` 打成 `dist/<id>-v<version>.mustard`（store 模式 zip），并重写 `dist/index.json`（包含 `id`、`name`、`version`、`spec`、`type`、`minApp`、`desc`、`sha256`、`url`）。它不会自动清理 `dist/` 里的历史旧包。
+
+> 应用默认从 `raw.githubusercontent.com` 读取索引（无 CDN 缓存，发版立即生效）。jsDelivr 有缓存（最长约 12 小时，可能出现「库里是新版、客户端还看到旧版」），宿主会做 raw 镜像回退，但**不要作为索引主地址**。
+
+## 发布流程
+
+1. 修改 `plugins/<id>/`；发布前把 `plugin.json` 的 `version`（整数）加 1；
+2. 按上面的命令跑 `node scripts/check.mjs` 与 `node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist`；
+3. 检查 `dist/index.json` 里对应条目的 `version`、`sha256`、`url` 正确；
+4. 提交改动并推送（不要 force push）：
+   ```bash
+   git add plugins/<id> dist/index.json dist/<id>-v<version>.mustard
+   git commit -m "<id> v<version>: 本次改动摘要"
+   git push origin rewrite
+   ```
+5. 按本仓库约定，在 `rewrite` 分支提交后，通过 GitHub API（或 PR / 合并）把 `main` 更新到该提交，使 `https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/index.json` 生效；
+6. 在应用「插件」页刷新来源库或等待自动检查更新（进入插件页 6 小时内只自动检查一次）。
+
+> 宿主的更新检查比较 `version` 数值；只改代码不涨版本，用户不会收到更新。
+
+## 插件列表（20 个）
+
+版本号读取自各 `plugins/<id>/plugin.json`。
+
+### 媒体解析（media，10 个）
+
+| id | 名称 | 版本 |
+|---|---|---|
+| `acfun` | AcFun | 1 |
+| `bilibili` | 哔哩哔哩 | 6 |
+| `douyin` | 抖音 | 1 |
+| `instagram` | Instagram | 2 |
+| `kuaishou` | 快手 | 1 |
+| `pixiv` | Pixiv | 2 |
+| `twitter` | X（推特） | 1 |
+| `wechat-mp` | 微信公众号 | 4 |
+| `weibo` | 微博 | 8 |
+| `xiaohongshu` | 小红书 | 9 |
+
+### 网盘（drive，10 个）
+
+| id | 名称 | 版本 |
+|---|---|---|
+| `baidu` | 百度网盘 | 2 |
+| `c139` | 139 云盘 | 2 |
+| `guangya` | 光鸭云盘 | 3 |
+| `ilanzou` | 蓝奏云优享版 | 3 |
+| `lanzou` | 蓝奏云 | 4 |
+| `pan115` | 115 网盘 | 2 |
+| `pan123` | 123 云盘 | 3 |
+| `quark` | 夸克网盘 | 3 |
+| `uc` | UC 网盘 | 2 |
+| `xunlei` | 迅雷网盘 | 4 |
 
 ## 约定
 
-- `id` 必须与目录名一致；`spec` 主版本为 `1` 时宿主保证向后兼容
-- 权限未声明 = 直接拒绝（`request:<域名>`、`download`、`session`、`login`、`webview`）
-- 插件不能访问原生能力（BT/磁力、相册写入、设备指纹）——那些由宿主完成
+- `id` 必须与目录名一致；建议使用小写字母 / 数字 / 短横线。
+- 清单没有 `ui` 字段，解析入口固定是 `ui/index.html`；`icon` 默认 `icon.png`。
+- 权限未声明即拒绝；所有需要访问的域名都必须写进 `permissions`（`request:<domain>`），宿主用 `allowsHost` 校验。
+- 插件不在 JS 里写死 Cookie / token / 账号；登录态从 `mustard.session()` 取。
+- 失败必须如实返回 `{ ok:false, error:{ code, message } }`，不能假装成功。
+- 插件自带登录页（`login.mode = "page"`）只对 Mustard 官方库来源（`raw.githubusercontent.com` 上本仓库）开放；`login.page` 写 `ui/login.html`。
+- 插件不能直接使用原生能力（BT / 磁力、相册写入、原生 SDK、下载内核）；这些由宿主完成。插件通过桥调用宿主能力。
+
+完整的字段、权限、桥 API、登录配置、设置项、调试与踩坑清单见 [docs/插件开发指南.md](docs/插件开发指南.md)。
