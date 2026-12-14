@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-14T06:37:38.576Z",
+  "generatedAt": "2026-12-14T08:22:11.158Z",
   "plugins": [
     {
       "id": "acfun",
@@ -203,13 +203,13 @@
     {
       "id": "xiaohongshu",
       "name": "小红书",
-      "version": 6,
+      "version": 7,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
-      "desc": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片；v5 起显式读 session().cookie 并按原版解析器同口径请求（桌面 UA explore → iOS UA discovery），cookie 为空时单独报 NO_SESSION 而不是笼统的「需要登录」",
-      "sha256": "52cbbf259aa0951a013acd688c109430daecd9b217701645f7f79dc1c4b598ca",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v6.mustard"
+      "desc": "小红书：短链(xhslink)改用 iPhone UA 取页（桌面 UA 会 302 到登录页，导致图文解析失败）；图集取 sns-img 原图、视频优先 originVideoKey；v5 起显式读 session().cookie",
+      "sha256": "8b83759b36a717d8e4291be8fc6ecfd9f1996a527ba5e438e33464b7d8901fd5",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v7.mustard"
     },
     {
       "id": "xunlei",

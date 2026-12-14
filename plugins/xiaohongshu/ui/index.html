@@ -103,6 +103,17 @@
     return h;
   }
 
+  /**
+   * 短链（xhslink.com）专用请求头。
+   *
+   * 实测（2026-12-14）：短链用桌面 UA 会 302 到 /login，页面里没有笔记体；
+   * 用纯 iPhone UA（**不带** X-Requested-With 等 XHR 头）才会落在
+   * /discovery/item/<id> 的 SSR 页面，HTML 里直接带 __INITIAL_STATE__，可就地解析。
+   */
+  function headersShort() {
+    return { 'User-Agent': UA_IPHONE, 'Accept-Language': 'zh-CN,zh;q=0.9' };
+  }
+
   /** discovery 形态的请求头（对齐 XhsParser.discoveryHeaders） */
   function headersXhr() {
     var h = {
@@ -301,7 +312,7 @@
       stages.push({ url: 'https://www.xiaohongshu.com/explore/' + noteId + query, headers: headersExplore() });
       stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + noteId + query, headers: headersXhr() });
     } else {
-      stages.push({ url: target, headers: headersExplore() });
+      stages.push({ url: target, headers: headersShort() });
     }
 
     var html = '';

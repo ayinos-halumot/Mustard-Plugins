@@ -1,11 +1,11 @@
 {
   "id": "xiaohongshu",
   "name": "小红书",
-  "version": 6,
+  "version": 7,
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "media",
-  "description": "小红书：深度解析 __INITIAL_STATE__（不再依赖固定层级）、图集取 sns-img-bd 去水印原图（bd/qc/hw/qn 四线路）、视频优先 originVideoKey 原视频再按码率取最高、支持实况照片；v5 起显式读 session().cookie 并按原版解析器同口径请求（桌面 UA explore → iOS UA discovery），cookie 为空时单独报 NO_SESSION 而不是笼统的「需要登录」",
+  "description": "小红书：短链(xhslink)改用 iPhone UA 取页（桌面 UA 会 302 到登录页，导致图文解析失败）；图集取 sns-img 原图、视频优先 originVideoKey；v5 起显式读 session().cookie",
   "author": "Mustard",
   "ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
   "match": [
@@ -26,7 +26,10 @@
     "web": {
       "url": "https://www.xiaohongshu.com/login"
     },
-    "cookieDomains": ["xhscdn.com", "xiaohongshu.com"],
+    "cookieDomains": [
+      "xhscdn.com",
+      "xiaohongshu.com"
+    ],
     "ua": "desktop"
   },
   "settings": []
