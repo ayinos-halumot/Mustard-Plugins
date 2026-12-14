@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-14T06:25:49.462Z",
+  "generatedAt": "2026-12-14T06:29:31.675Z",
   "plugins": [
     {
       "id": "acfun",
@@ -27,13 +27,13 @@
     {
       "id": "bilibili",
       "name": "哔哩哔哩",
-      "version": 4,
+      "version": 5,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "B 站：视频 wbi 签名取 DASH 最高画质（未登录 720P、登录 1080P，分轨自动合轨）；新增图文动态（opus）解析，b23.tv / bili2233.cn 短链自动识别，图片取原图、实况图带 motionUrl",
-      "sha256": "105f08a708cddf8137ae79d3197a075e78a1de3e06624304f9ef30a97bb657cf",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/bilibili-v4.mustard"
+      "sha256": "5126f241337902e07047b12ae7b1c84329ab04f16d53ae5dffdb9364c63947d7",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/bilibili-v5.mustard"
     },
     {
       "id": "c139",

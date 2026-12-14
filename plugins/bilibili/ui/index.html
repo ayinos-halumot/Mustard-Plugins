@@ -308,7 +308,7 @@
       if (m0) { m = m0; av = null; }
       else if (a0) { av = a0; m = null; }
       else if (!opusId) {
-        opusId = (/\/opus\/(\d{15,})/i.exec(body0) || [])[1] || (/\b(\d{19})\b/.exec(body0) || [])[1] || '';
+        opusId = (/\/opus\/(\d{15,})/i.exec(body0) || [])[1] || (/\b(\d{15,19})\b/.exec(body0) || [])[1] || '';
       }
     }
     if (opusId) {
