@@ -237,34 +237,63 @@
     if (pIdx > 0) {
       var arrStart = html.indexOf('[', pIdx);
       if (arrStart > 0) {
-        var dep = 0, inStr = false, esc = false, arrEnd = -1;
+        // 页面里 picture_page_info_list 是 **JS 对象字面量**（键不带引号、字符串用单引号、还有 '2560' * 1 这种算式），
+        // 不是合法 JSON —— 旧实现直接 JSON.parse 必然抛错，被 catch 吞掉后只剩封面/正文 img 两张图。
+        // 这里改成「括号配平取数组 + 按顶层项切块 + 正则取字段」的容错解析。
+        var dep = 0, q = '', esc = false, arrEnd = -1;
         for (var j = arrStart; j < html.length; j++) {
           var ch = html.charAt(j);
-          if (inStr) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === '"') inStr = false; continue; }
-          if (ch === '"') { inStr = true; continue; }
+          if (q) { if (esc) esc = false; else if (ch === '\\') esc = true; else if (ch === q) q = ''; continue; }
+          if (ch === '"' || ch === "'") { q = ch; continue; }
           if (ch === '[' || ch === '{') dep++;
           else if (ch === ']' || ch === '}') { dep--; if (dep === 0) { arrEnd = j + 1; break; } }
         }
         if (arrEnd > 0) {
-          try {
-            var arr = JSON.parse(html.slice(arrStart, arrEnd));
-            for (var pi = 0; pi < arr.length; pi++) {
-              var it = arr[pi] || {};
-              var cdn = it.cdn_url || it.cdn_url_backup || '';
-              var rec = cdn ? addImage(cdn, null) : null;
-              if (it.live_photo) {
-                var lpRaw = typeof it.live_photo === 'string'
-                  ? it.live_photo
-                  : (it.live_photo.video_url || it.live_photo.url || '');
-                var lp = unescapeHtml(lpRaw);
-                if (lp) {
-                  // 登记「这段实况视频属于某张图」：④ 里不能再把它当独立 video 输出，否则会重复下载
-                  liveVideos[videoKey(lp)] = 1;
-                  if (rec) rec.extra = { motionUrl: lp };
-                }
+          var arrText = html.slice(arrStart, arrEnd);
+          // 切出顶层对象
+          var items = [], d2 = 0, st = -1, q2 = '', e2 = false;
+          for (var k = 0; k < arrText.length; k++) {
+            var c2 = arrText.charAt(k);
+            if (q2) { if (e2) e2 = false; else if (c2 === '\\') e2 = true; else if (c2 === q2) q2 = ''; continue; }
+            if (c2 === '"' || c2 === "'") { q2 = c2; continue; }
+            if (c2 === '{') { if (d2 === 0) st = k; d2++; }
+            else if (c2 === '}') { d2--; if (d2 === 0 && st >= 0) { items.push(arrText.slice(st, k + 1)); st = -1; } }
+          }
+          for (var pi = 0; pi < items.length; pi++) {
+            var it = items[pi] || '';
+            // 主图：每项第一个 cdn_url（后面 watermark_info 里还有带水印的 cdn_url，不能要）
+            var cm = it.match(/cdn_url\s*:\s*['"]([^'"]+)['"]/);
+            if (!cm) continue;
+            var cdn = unescapeHtml(cm[1]);
+            var rec = addImage(cdn, null);
+            // 实况照片：live_photo.format_info[] 里取最大的一路（通常第一条 format_id '0' 是原画）
+            var lm = it.match(/live_photo\s*:\s*\{/);
+            if (lm) {
+              var lstart = lm.index + lm[0].length - 1;
+              var ld = 0, lq = '', le = false, lend = -1;
+              for (var x = lstart; x < it.length; x++) {
+                var cx = it.charAt(x);
+                if (lq) { if (le) le = false; else if (cx === '\\') le = true; else if (cx === lq) lq = ''; continue; }
+                if (cx === '"' || cx === "'") { lq = cx; continue; }
+                if (cx === '{') ld++;
+                else if (cx === '}') { ld--; if (ld === 0) { lend = x + 1; break; } }
+              }
+              var lpBlock = lend > 0 ? it.slice(lstart, lend) : '';
+              var best = '', bestSize = -1;
+              var reU = /url\s*:\s*['"]([^'"]+)['"]/g;
+              var um;
+              while ((um = reU.exec(lpBlock)) !== null) {
+                var after = lpBlock.slice(um.index, um.index + 200);
+                var sm = after.match(/file_size\s*:\s*['"]?(\d+)/);
+                var sz = sm ? Number(sm[1]) : 0;
+                if (sz > bestSize) { bestSize = sz; best = unescapeHtml(um[1]); }
+              }
+              if (best && rec) {
+                liveVideos[videoKey(best)] = 1;
+                rec.extra = { motionUrl: best };
               }
             }
-          } catch (e) { /* 结构变了就跳过，继续用 ① 的结果 */ }
+          }
         }
       }
     }

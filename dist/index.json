@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-15T15:34:58.429Z",
+  "generatedAt": "2026-12-15T15:37:07.425Z",
   "plugins": [
     {
       "id": "acfun",
@@ -181,13 +181,13 @@
     {
       "id": "wechat-mp",
       "name": "微信公众号",
-      "version": "1.4.2",
+      "version": "1.4.3",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "公众号文章：正文图统一折算 /0 原图（实测 PNG 提升 2.4 倍）、兼容 data-src/data-original/data-oversubscription-url 与转义写法、图片消息型 JSON 列表与实况、内嵌 mpvideo 与播放地址兜底、风控验证页明确识别",
-      "sha256": "32825bbbc1e35117339855d396b9bc4e4e6ede74a8623eaa9d81c1965aaf6b8c",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/wechat-mp-v1.4.2.mustard"
+      "sha256": "e3362f97773e3bae483dc347f0be1ccfbfbd5606169f412ddd44a5c9c1e645f9",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/wechat-mp-v1.4.3.mustard"
     },
     {
       "id": "weibo",
