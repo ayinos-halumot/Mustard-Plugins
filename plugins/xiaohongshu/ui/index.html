@@ -342,10 +342,13 @@
       try { extra = JSON.parse((sess && sess.extra) || '{}'); } catch (e0) { extra = {}; }
       if (extra && (extra.nickname || extra.nickName)) return;
       if (!mustard.webviewEval) return;
+      // 24h 节流：失败过一次就别每次解析都开一次 WebView（那会白白拖慢解析）
+      if (extra && extra.nickTriedAt && Date.now() - Number(extra.nickTriedAt) < 86400000) return;
+      try { await mustard.session.save({ extra: { nickTriedAt: Date.now() }, merge: true }); } catch (eT) {}
       var r = await mustard.webviewEval({
         url: 'https://www.xiaohongshu.com/explore',
         cookie: (sess && sess.cookie) || '',
-        timeoutSec: 25,
+        timeoutSec: 12,
         script: 'JSON.stringify((window.__INITIAL_STATE__ && (window.__INITIAL_STATE__.user || window.__INITIAL_STATE__.userInfo)) || null)'
       });
       if (!r || !r.ok || !r.value) return;
@@ -363,6 +366,9 @@
   if (!target) { fail('PARSE_FAILED', '缺少 url 参数（宿主应以 ?url= 传入）'); return; }
 
   try {
+    // 昵称同步放后台（不 await）：它要开隐藏 WebView，会拖慢解析结果返回。
+    (function kick(){ try { syncAccountNickname(); } catch (eK) {} })();
+
     /* ① 取笔记页：按原版解析器的两条形态依次试（见文件头 UA 说明）
      *    - explore   ：桌面 UA 取 /explore/<id>?xsec_token=…
      *    - discovery ：iOS UA + XHR 头取 /discovery/item/<id>?xsec_token=…
@@ -567,7 +573,6 @@
     if (media.some(function (x) { return x.motionUrl; })) notices.push('含实况照片，宿主会合成为动态照片');
     if (!videoQuality && vid) notices.push('视频块存在但没解析出直链');
 
-    await syncAccountNickname();
     finish({
       ok: true,
       title: title,
