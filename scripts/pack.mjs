@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 打包：node scripts/pack.mjs <index.json 的基地址>
 // 产出 dist/<id>-v<version>.mustard 与 dist/index.json（含 sha256）。
-// version 是语义化 `大.次.小`（如 1.11.0）；旧整数写法会被归一成 1.N.0 并打印警告。
+// version 是语义化 `大.次.小`（如 1.11.0）或 `大.次.小-devN`（N 为正整数）；旧整数写法会被归一成 1.N.0 并打印警告。
 // 纯 Node，无第三方依赖（自己写 store 模式的 zip）。
 
 import fs from 'node:fs';
@@ -98,7 +98,7 @@ for (const id of fs.readdirSync(PLUGINS)) {
   if (isLegacyVersion(manifest.version)) {
     console.log(`  ! ${id} 的 version 还是旧整数 ${manifest.version}，已按 ${normalizeVersion(manifest.version)} 处理`);
   } else if (!isSemver(manifest.version)) {
-    console.log(`  ! ${id} 的 version 不是 "大.次.小"（${JSON.stringify(manifest.version)}），已按 ${normalizeVersion(manifest.version)} 处理`);
+    console.log(`  ! ${id} 的 version 不是 "大.次.小" 或 "大.次.小-devN"（${JSON.stringify(manifest.version)}），已按 ${normalizeVersion(manifest.version)} 处理`);
   }
   const version = normalizeVersion(manifest.version);
   const file = `${id}-v${version}.mustard`;

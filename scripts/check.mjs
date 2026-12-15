@@ -62,13 +62,13 @@ function checkOne(id) {
   if (m.id && m.id !== id) err(id, `目录名与 id 不一致（${m.id}）`);
   if (m.type && !TYPES.has(m.type)) err(id, `type 非法：${m.type}（可选 media / drive）`);
 
-  // version：语义化 `大.次.小`（如 "1.11.0"）。
+  // version：语义化 `大.次.小`（如 "1.11.0"）或 `大.次.小-devN`（N 为正整数、无前导零，如 "1.12.0-dev3"）。
   //   旧整数写法宿主仍能读（归一成 1.N.0），但这里只警告，不再当合法写法。
   if (m.version !== undefined && m.version !== '') {
     if (isLegacyVersion(m.version)) {
-      warn(id, `version 是旧整数写法 ${JSON.stringify(m.version)}，请改成 "${normalizeVersion(m.version)}"（大.次.小）`);
+      warn(id, `version 是旧整数写法 ${JSON.stringify(m.version)}，请改成 "${normalizeVersion(m.version)}"（大.次.小 或 大.次.小-devN）`);
     } else if (!isSemver(m.version)) {
-      err(id, `version 非法：${JSON.stringify(m.version)}（应为 "大.次.小" 三段数字，如 "1.11.0"）`);
+      err(id, `version 非法：${JSON.stringify(m.version)}（应为 "大.次.小" 或 "大.次.小-devN"（N 为正整数），如 "1.11.0" / "1.12.0-dev3"）`);
     }
   }
 

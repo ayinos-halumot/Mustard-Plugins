@@ -39,13 +39,13 @@ node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-P
 
 `check.mjs` 检查：清单必填项、`id` 与目录名一致、`type` 合法（`media` / `drive`）、`match` 正则、权限声明提示、文件数与单文件大小（≤ 40 个、单文件 ≤ 512KB）、`ui/index.html` 存在、内联 `<script>` 语法、`login.page` 存在、`settings` 的 key / type / `select.options`。有错误时退出码为 1。
 
-`pack.mjs` 会：把每个 `plugins/<id>/` 打成 `dist/<id>-v<大.次.小>.mustard`（store 模式 zip，例如 `dist/xiaohongshu-v1.11.0.mustard`），并重写 `dist/index.json`（包含 `id`、`name`、`version`、`spec`、`type`、`minApp`、`desc`、`sha256`、`url`；`version` 是字符串）。它不会自动清理 `dist/` 里的历史旧包。
+`pack.mjs` 会：把每个 `plugins/<id>/` 打成 `dist/<id>-v<version>.mustard`（store 模式 zip，例如 `dist/xiaohongshu-v1.11.0.mustard`，测试版保留后缀如 `dist/xiaohongshu-v1.12.0-dev3.mustard`），并重写 `dist/index.json`（包含 `id`、`name`、`version`、`spec`、`type`、`minApp`、`desc`、`sha256`、`url`；`version` 是字符串）。它不会自动清理 `dist/` 里的历史旧包。
 
 > 应用默认从 `raw.githubusercontent.com` 读取索引（无 CDN 缓存，发版立即生效）。jsDelivr 有缓存（最长约 12 小时，可能出现「库里是新版、客户端还看到旧版」），宿主会做 raw 镜像回退，但**不要作为索引主地址**。
 
 ## 发布流程
 
-1. 修改 `plugins/<id>/`；发布前按改动性质递增 `plugin.json` 的 `version`（语义化 `大.次.小`：大 = 大幅改动如 UI / 底层重构，次 = 功能添加，小 = bug 修复）；
+1. 修改 `plugins/<id>/`；发布前按改动性质递增 `plugin.json` 的 `version`（正式版 `大.次.小`：大 = 大幅改动如 UI / 底层重构，次 = 功能添加，小 = bug 修复；测试版 `大.次.小-devN`，N 为正整数、无前导零，如 `1.12.0-dev3`）；
 2. 按上面的命令跑 `node scripts/check.mjs` 与 `node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist`；
 3. 检查 `dist/index.json` 里对应条目的 `version`、`sha256`、`url` 正确；
 4. 提交改动并推送（不要 force push）：
@@ -57,11 +57,13 @@ node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-P
 5. 按本仓库约定，在 `rewrite` 分支提交后，通过 GitHub API（或 PR / 合并）把 `main` 更新到该提交，使 `https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/index.json` 生效；
 6. 在应用「插件」页刷新来源库或等待自动检查更新（进入插件页 6 小时内只自动检查一次）。
 
-> 宿主的更新检查按语义化 `大.次.小` 比较 `version`（三段数字，缺段补 0）；只改代码不涨版本，用户不会收到更新。旧的整数版本号宿主读成 `1.N.0`（`11` 变成 `1.11.0`），所以老设备不会漏更新；本仓库已全部转成三段写法。
+> **版本规则**：`check.mjs` 接受 `大.次.小` 与 `大.次.小-devN`（N 为正整数，小写 `dev`、无前导零），`-beta` / `-dev0` / `-dev01` 等判错误；旧整数 `1`、`6`、`11` 仍只警告并归一为 `1.N.0`（`11` → `1.11.0`）。比较时先比核心三段，同核心 `1.12.0-dev3 < 1.12.0-dev4 < 1.12.0`，dev 数字按数值比较（`dev10 > dev2`），不同核心按原三段（`1.12.0 < 1.13.0-dev1`）；只改代码不涨版本，用户不会收到更新。
+>
+> **测试版默认屏蔽**：应用「设置 → 网络与更新 → 接受测试版插件（-devN）」默认关闭。关闭时来源库列表不显示 `-devN`，自动检查、单插件检查、来源库「检查并更新」都跳过测试版，从文件安装会弹确认框；已安装的测试版仍可升级到更高正式版。打开后测试版正常出现在列表与更新里，文件安装不再弹该确认。发布测试版时请提醒用户开启该开关。
 
 ## 插件列表（20 个）
 
-版本号读取自各 `plugins/<id>/plugin.json`，写法是语义化 `大.次.小`（大 = 大幅改动，次 = 功能添加，小 = bug 修复）；早期整数版本 `N` 对应 `1.N.0`。
+版本号读取自各 `plugins/<id>/plugin.json`，正式版写法是语义化 `大.次.小`（大 = 大幅改动，次 = 功能添加，小 = bug 修复），测试版可加 `-devN` 后缀；早期整数版本 `N` 对应 `1.N.0`。
 
 ### 媒体解析（media，10 个）
 
