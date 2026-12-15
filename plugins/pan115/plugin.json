@@ -1,7 +1,7 @@
 {
   "id": "pan115",
   "name": "115 网盘",
-  "version": 2,
+  "version": "1.2.0",
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",

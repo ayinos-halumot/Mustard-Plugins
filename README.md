@@ -39,13 +39,13 @@ node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-P
 
 `check.mjs` 检查：清单必填项、`id` 与目录名一致、`type` 合法（`media` / `drive`）、`match` 正则、权限声明提示、文件数与单文件大小（≤ 40 个、单文件 ≤ 512KB）、`ui/index.html` 存在、内联 `<script>` 语法、`login.page` 存在、`settings` 的 key / type / `select.options`。有错误时退出码为 1。
 
-`pack.mjs` 会：把每个 `plugins/<id>/` 打成 `dist/<id>-v<version>.mustard`（store 模式 zip），并重写 `dist/index.json`（包含 `id`、`name`、`version`、`spec`、`type`、`minApp`、`desc`、`sha256`、`url`）。它不会自动清理 `dist/` 里的历史旧包。
+`pack.mjs` 会：把每个 `plugins/<id>/` 打成 `dist/<id>-v<大.次.小>.mustard`（store 模式 zip，例如 `dist/xiaohongshu-v1.11.0.mustard`），并重写 `dist/index.json`（包含 `id`、`name`、`version`、`spec`、`type`、`minApp`、`desc`、`sha256`、`url`；`version` 是字符串）。它不会自动清理 `dist/` 里的历史旧包。
 
 > 应用默认从 `raw.githubusercontent.com` 读取索引（无 CDN 缓存，发版立即生效）。jsDelivr 有缓存（最长约 12 小时，可能出现「库里是新版、客户端还看到旧版」），宿主会做 raw 镜像回退，但**不要作为索引主地址**。
 
 ## 发布流程
 
-1. 修改 `plugins/<id>/`；发布前把 `plugin.json` 的 `version`（整数）加 1；
+1. 修改 `plugins/<id>/`；发布前按改动性质递增 `plugin.json` 的 `version`（语义化 `大.次.小`：大 = 大幅改动如 UI / 底层重构，次 = 功能添加，小 = bug 修复）；
 2. 按上面的命令跑 `node scripts/check.mjs` 与 `node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist`；
 3. 检查 `dist/index.json` 里对应条目的 `version`、`sha256`、`url` 正确；
 4. 提交改动并推送（不要 force push）：
@@ -57,41 +57,41 @@ node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-P
 5. 按本仓库约定，在 `rewrite` 分支提交后，通过 GitHub API（或 PR / 合并）把 `main` 更新到该提交，使 `https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/index.json` 生效；
 6. 在应用「插件」页刷新来源库或等待自动检查更新（进入插件页 6 小时内只自动检查一次）。
 
-> 宿主的更新检查比较 `version` 数值；只改代码不涨版本，用户不会收到更新。
+> 宿主的更新检查按语义化 `大.次.小` 比较 `version`（三段数字，缺段补 0）；只改代码不涨版本，用户不会收到更新。旧的整数版本号宿主读成 `1.N.0`（`11` 变成 `1.11.0`），所以老设备不会漏更新；本仓库已全部转成三段写法。
 
 ## 插件列表（20 个）
 
-版本号读取自各 `plugins/<id>/plugin.json`。
+版本号读取自各 `plugins/<id>/plugin.json`，写法是语义化 `大.次.小`（大 = 大幅改动，次 = 功能添加，小 = bug 修复）；早期整数版本 `N` 对应 `1.N.0`。
 
 ### 媒体解析（media，10 个）
 
 | id | 名称 | 版本 |
 |---|---|---|
-| `acfun` | AcFun | 1 |
-| `bilibili` | 哔哩哔哩 | 6 |
-| `douyin` | 抖音 | 1 |
-| `instagram` | Instagram | 2 |
-| `kuaishou` | 快手 | 1 |
-| `pixiv` | Pixiv | 2 |
-| `twitter` | X（推特） | 1 |
-| `wechat-mp` | 微信公众号 | 4 |
-| `weibo` | 微博 | 8 |
-| `xiaohongshu` | 小红书 | 9 |
+| `acfun` | AcFun | 1.1.0 |
+| `bilibili` | 哔哩哔哩 | 1.6.0 |
+| `douyin` | 抖音 | 1.1.0 |
+| `instagram` | Instagram | 1.2.0 |
+| `kuaishou` | 快手 | 1.1.0 |
+| `pixiv` | Pixiv | 1.2.0 |
+| `twitter` | X（推特） | 1.1.0 |
+| `wechat-mp` | 微信公众号 | 1.4.0 |
+| `weibo` | 微博 | 1.8.0 |
+| `xiaohongshu` | 小红书 | 1.11.0 |
 
 ### 网盘（drive，10 个）
 
 | id | 名称 | 版本 |
 |---|---|---|
-| `baidu` | 百度网盘 | 2 |
-| `c139` | 139 云盘 | 2 |
-| `guangya` | 光鸭云盘 | 3 |
-| `ilanzou` | 蓝奏云优享版 | 3 |
-| `lanzou` | 蓝奏云 | 4 |
-| `pan115` | 115 网盘 | 2 |
-| `pan123` | 123 云盘 | 3 |
-| `quark` | 夸克网盘 | 3 |
-| `uc` | UC 网盘 | 2 |
-| `xunlei` | 迅雷网盘 | 4 |
+| `baidu` | 百度网盘 | 1.2.0 |
+| `c139` | 139 云盘 | 1.2.0 |
+| `guangya` | 光鸭云盘 | 1.3.0 |
+| `ilanzou` | 蓝奏云优享版 | 1.3.0 |
+| `lanzou` | 蓝奏云 | 1.4.0 |
+| `pan115` | 115 网盘 | 1.2.0 |
+| `pan123` | 123 云盘 | 1.3.0 |
+| `quark` | 夸克网盘 | 1.3.0 |
+| `uc` | UC 网盘 | 1.2.0 |
+| `xunlei` | 迅雷网盘 | 1.4.0 |
 
 ## 约定
 

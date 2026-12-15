@@ -56,13 +56,14 @@
    node scripts/check.mjs
    node scripts/pack.mjs https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist
    ```
-   确认 `dist/index.json` 的版本、`sha256`、`url` 正确，`dist/` 里旧包不必手动删。
+   确认 `dist/index.json` 的版本、`sha256`、`url` 正确。`pack.mjs` 只新增 / 覆盖包，不清理旧包：同一插件在 `dist/` 里只应留一份（历史上的旧版本号包要手动删掉，避免一个插件两份包）。
 5. **改 `version`**
-   - `plugins/<id>/plugin.json` 的 `version` 是整数，每次发布 +1；不涨版本宿主不会提示更新。
+   - `plugins/<id>/plugin.json` 的 `version` 是语义化字符串 `大.次.小`（如 `"1.11.0"`）：**大版本**= 大幅改动（UI、底层重构），**次版本**= 功能添加，**小版本**= bug 修复；不涨版本宿主不会提示更新。
+   - 旧的整数写法（`1`、`6`、`11`）宿主仍能读，会归一成 `1.N.0`（`11` 变成 `1.11.0`），所以老设备不会漏更新；本仓库 20 个插件已全部转成三段写法。`check.mjs` 对整数写法只报警告，`version` 不是三段数字才判错误。
    - `minApp` 按契约要求填写（当前库统一 `2.0.0`）。
 6. **提交**
    - 提交内容：`plugins/<id>/`、对应的 `dist/<id>-v<version>.mustard`、`dist/index.json`（以及需要同步的文档）。
-   - 提交信息写清插件 id 与版本，例如 `weibo v9: 图片探测预算修正`。
+   - 提交信息写清插件 id 与版本，例如 `weibo 1.9.0: 图片探测预算修正`。
    - 禁止 force push。仓库约定：先在 `rewrite` 分支提交并推送，再通过 GitHub API（或 PR / 合并）把 `main` 更新到该提交；确认 `https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/index.json` 已反映新版本。
    - 不要提交临时 harness、fixture 里的敏感 Cookie、本地日志。
 

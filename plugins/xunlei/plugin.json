@@ -1,7 +1,7 @@
 {
   "id": "xunlei",
   "name": "迅雷网盘",
-  "version": 4,
+  "version": "1.4.0",
   "spec": "1.0",
   "minApp": "2.0.0",
   "type": "drive",

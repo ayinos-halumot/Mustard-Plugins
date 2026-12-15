@@ -1,226 +1,226 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-15T02:49:28.121Z",
+  "generatedAt": "2026-12-15T03:18:20.859Z",
   "plugins": [
     {
       "id": "acfun",
       "name": "AcFun",
-      "version": 1,
+      "version": "1.1.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "AcFun：取 ?quickViewId=videoInfo_new&ajaxpipe=1 页面里的 window.videoInfo，解开两层转义后从 ksPlayJson.adaptationSet[0].representation 取 m3u8（默认第 4 档 = 原版口径，可在设置里改成最高档），按 isHls 交给宿主 HLS 下载路径",
-      "sha256": "a9463570be91b571485661a6b5a18cc6183bb0d9ac02d5dbca6d764640594a81",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/acfun-v1.mustard"
+      "sha256": "ccf584dc6352716392f2396a186f1ad44058682ca147541a1025d2a052072781",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/acfun-v1.1.0.mustard"
     },
     {
       "id": "baidu",
       "name": "百度网盘",
-      "version": 2,
+      "version": "1.2.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "百度网盘：分享链接列文件（share/verify + xpan/share list，支持子目录与提取码）与取直链（share/transfer 转存临时目录 → locatedownload appall 明文直链），登录态用 BDUSS",
-      "sha256": "f7320c2788b872a375f45a59f646bf3908aa2036f774ee7d1550cfb246827097",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/baidu-v2.mustard"
+      "sha256": "f63ebd51a0f5a13d2136b8748d0bc11c65e81d657929c24c967776d484ba722c",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/baidu-v1.2.0.mustard"
     },
     {
       "id": "bilibili",
       "name": "哔哩哔哩",
-      "version": 6,
+      "version": "1.6.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "B 站：视频 wbi 签名取 DASH 最高画质（未登录 720P、登录 1080P，分轨自动合轨）；新增图文动态（opus）解析，b23.tv / bili2233.cn 短链自动识别，图片取原图、实况图带 motionUrl",
-      "sha256": "2a0ac883dbe51458266f6b36185e240024558282ccd7dbafb657014e49f7161d",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/bilibili-v6.mustard"
+      "sha256": "360851ec506ed8f69e04bf3013bdd6189c0e93bab3d453fbee2c8f44c70fefcd",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/bilibili-v1.6.0.mustard"
     },
     {
       "id": "c139",
       "name": "139 云盘",
-      "version": 2,
+      "version": "1.2.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "139 云盘（中国移动·和彩云）：分享链接/口令 → 文件列表与 OBS 预签名直链（getOutLinkInfoV6 / dlFromOutLinkV3，请求响应 AES-CBC 加密，mcloud-sign 按明文签名）",
-      "sha256": "49d28ce03f3f121de16f80fd11344c111bdf49191dff3f39d0332317fa0b9f46",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/c139-v2.mustard"
+      "sha256": "e1a3de94fb7ebdb42f66bf6d2f2ac206273f4c46885813c6bcea4f8f32eec695",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/c139-v1.2.0.mustard"
     },
     {
       "id": "douyin",
       "name": "抖音",
-      "version": 1,
+      "version": "1.1.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "抖音：短链/长链识别后取 iesdouyin 分享页 SSR 的 window._ROUTER_DATA（先注册匿名 ttwid），视频走 aweme/v1/play 逐档探测（1080p/720p/540p/360p，按体积取最大、playwm→play 去水印），图文逐张取原图；无数据时换一枚 ttwid 重试一次",
-      "sha256": "20efc5e9de9f85c6e73a7cad74f3400284aba4bb5279f67b010262ea635b8705",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/douyin-v1.mustard"
+      "sha256": "835c2ca97b6ccb14b163a576751967b13075b4e5ccb3e21618cdbd165a82541f",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/douyin-v1.1.0.mustard"
     },
     {
       "id": "guangya",
       "name": "光鸭云盘",
-      "version": 3,
+      "version": "1.3.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "光鸭云盘：分享链接匿名列文件（share_access_token + share_page_files_list），分享取直链（get_share_download_url）；分享者关闭免登录下载（业务码 207）时需登录态转存，插件报 NEED_LOGIN",
-      "sha256": "883b832f86ab8ce22777b7918775070b5e24e3d35c8afaab52bed223f23a9835",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/guangya-v3.mustard"
+      "sha256": "05f7bce78d1224443c07e0410db61a3dbafdb4b2c37e8c74432844edb4dbff05",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/guangya-v1.3.0.mustard"
     },
     {
       "id": "ilanzou",
       "name": "蓝奏云优享版",
-      "version": 3,
+      "version": "1.3.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "蓝奏云优享版：匿名分享列目录（apix /unproved/share/list，timestamp 为 AES-128-ECB 签名）+ 匿名取直链（/unproved/file/redirect 302）；409 风控页与原版一样只重放一次，不做自动过验；账号 appToken 从宿主 session 读，插件不做转存",
-      "sha256": "2b2176653bf0de49efba66022aa69ae5a21c5fa6183fdef58ff3f99a5608c62e",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/ilanzou-v3.mustard"
+      "sha256": "a1c69adee960f71557d876a9b25c70b43e19c2d3476901f33e8eed724d1e41b6",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/ilanzou-v1.3.0.mustard"
     },
     {
       "id": "instagram",
       "name": "Instagram",
-      "version": 2,
+      "version": "1.2.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "Instagram 帖子/Reels：页面 HTML 的 video_versions 取单文件 mp4（合轨只作兜底）、image_versions2 取最大候选并还原成原图参数；多图轮播逐张展开",
-      "sha256": "de05805a1009b2ac4e1d6633986e7f6d0447c47a0ab6fce37e25d8f9649bc905",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/instagram-v2.mustard"
+      "sha256": "618cf238490196d4818ab52899c74840760e90133043c5b097349ea4309f56bc",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/instagram-v1.2.0.mustard"
     },
     {
       "id": "kuaishou",
       "name": "快手",
-      "version": 1,
+      "version": "1.1.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "快手：短链/分享码/长链统一先落到移动作品页（v.m.chenzhongtech.com/fw/photo/），抠 window.INIT_STATE 里第一个带 photo 的条目；视频取 mainMvUrls 单文件 mp4，图集按 cdnList+路由拼原图；iOS UA + v.kuaishou.com Referer 与原版一致",
-      "sha256": "0cc8725eb9003bab999f7ed9cfd73a9628a0220e217932dd492121481b1fb8c5",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/kuaishou-v1.mustard"
+      "sha256": "74e618ecc99f03c6cfb4bc36a4c40037210ad497a5a8a0c23cf0b0d3eede983c",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/kuaishou-v1.1.0.mustard"
     },
     {
       "id": "lanzou",
       "name": "蓝奏云",
-      "version": 4,
+      "version": "1.4.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "蓝奏云：落地页正则解析（iframe 下载页 / 同名 PHP 端点 ?file=N / var sign / data:{action:downprocess}），文件夹走 filemoreajax.php 分页（t/k 是随机变量名，须按 data 对象的变量引用解析；越界页回 zt=4 即列表结束），取链后探测下载节点：acw_sc__v2 人机校验按固定位置重排 + 掩码异或算出 Cookie 回放，遇「验证并下载」再提交 ajax.php 换终址。permissions 的域族与 LanzouConstants.HOST_REGEX 一一对应",
-      "sha256": "ebb257105a53a7b844eb61e403079a50c1d6f4027104b94a12d7e7160fc10a5f",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/lanzou-v4.mustard"
+      "sha256": "07197d636c0c4ff05c4b6cdc54bb43fb45e909af12b9a6c09e12069ded1f4461",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/lanzou-v1.4.0.mustard"
     },
     {
       "id": "pan115",
       "name": "115 网盘",
-      "version": 2,
+      "version": "1.2.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "115 网盘：分享链接/口令 → 文件列表（webapi share/snap）与直链（share/downurl；网页端 50029 时退回转存+电脑端加密接口 proapi/app/chrome/downurl，RSA+XOR 私有协议用纯 JS 复刻）",
-      "sha256": "d4cca1b7e2c9e72add65dcfa0fdc6d35c7dfccfabde86f9bc766f1c41ceaaac0",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/pan115-v2.mustard"
+      "sha256": "19e7d1036b54e0a1181430c33ff099afe5046bb4c32a7f68e688dc85000cb36e",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/pan115-v1.2.0.mustard"
     },
     {
       "id": "pan123",
       "name": "123 云盘",
-      "version": 3,
+      "version": "1.3.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "123 云盘：分享链接 → 文件列表（匿名 /b/api/share/get）与 CDN 直链（/b/api/share/download/info，需登录 Bearer + auth-key/auth-value 签名，设备标识 loginuuid 持久复用）",
-      "sha256": "ea3a599b516060e1c306920d441714463f8a7445bd10f5543652f087cd2c72fb",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/pan123-v3.mustard"
+      "sha256": "637b317db9862e4bd87efc2ef7f49a03b8e2d18eac9b283619c4e9f0bdff5a12",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/pan123-v1.3.0.mustard"
     },
     {
       "id": "pixiv",
       "name": "Pixiv",
-      "version": 2,
+      "version": "1.2.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "Pixiv 插画/漫画：ajax 接口取每页原图（p0…pN，不做裁切）；ugoira 动图与小说如实报不支持；匿名只能取公开作品",
-      "sha256": "db627630664d932402ccd1d1404797b703f5e0ec768690a77332d7a80ecb97e2",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/pixiv-v2.mustard"
+      "sha256": "79d514ba998e5ab43a794717e9edc6cb6b3f77554e0f17d724dceed8a5ab08e5",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/pixiv-v1.2.0.mustard"
     },
     {
       "id": "quark",
       "name": "夸克网盘",
-      "version": 3,
+      "version": "1.3.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "夸克网盘：分享链接列文件（sharepage/token + detail）与免转存取直链（file/download），登录态用宿主 session 里的 Cookie（__pus/__puus）",
-      "sha256": "5c024d4e2154f6a8c20e5508ef6a6fb056bac17644c73794f95b0441ba2cfb35",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/quark-v3.mustard"
+      "sha256": "fb556dbc849435e941eec7250057938acbe8cf31d455d624c85f6a40c49c4ec2",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/quark-v1.3.0.mustard"
     },
     {
       "id": "twitter",
       "name": "X（推特）",
-      "version": 1,
+      "version": "1.1.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "X（Twitter）帖子媒体：syndication 公开接口取图（?name=orig 原图）与视频（最高码率 mp4 / m3u8）；受保护与敏感内容需要登录 Cookie",
-      "sha256": "fbbe707eb8d299b462ddd97126cf45aa141f0ce883f680f21da8df596cc7ca55",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/twitter-v1.mustard"
+      "sha256": "c4705f5ef99ac83b72fba4f9221be1890223e7bd0dc9c60dec78423cef2e45e1",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/twitter-v1.1.0.mustard"
     },
     {
       "id": "uc",
       "name": "UC 网盘",
-      "version": 2,
+      "version": "1.2.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "UC 网盘：分享链接列文件（sharepage/token + transfer_share/detail，支持子目录）与取直链（file/download；登录态用 __pus/__puus，游客态自动携带 __pugs）",
-      "sha256": "633dc7fcb505971d7ce80803268230b0a1e2dd4806da3358922c8ca48e5aed62",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/uc-v2.mustard"
+      "sha256": "689c2b3672712113fd8ebd1b5f3d461a0a9779dd923a060460bbb2ea407a3e22",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/uc-v1.2.0.mustard"
     },
     {
       "id": "wechat-mp",
       "name": "微信公众号",
-      "version": 4,
+      "version": "1.4.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "公众号文章：正文图统一折算 /0 原图（实测 PNG 提升 2.4 倍）、兼容 data-src/data-original/data-oversubscription-url 与转义写法、图片消息型 JSON 列表与实况、内嵌 mpvideo 与播放地址兜底、风控验证页明确识别",
-      "sha256": "080f47ee6188da364c642e7e8d2fab3b881c086084b971ce79eb6db6b8ff5dc8",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/wechat-mp-v4.mustard"
+      "sha256": "ebc256e6b6d65cf08bcd4b41d6cf62c1fc76a65ee8336b3fb59abc0c8f15c8c3",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/wechat-mp-v1.4.0.mustard"
     },
     {
       "id": "weibo",
       "name": "微博",
-      "version": 8,
+      "version": "1.8.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "微博：视频页改用组件接口拿多档码率（1080P 原画优先）；正文视频有 page_id 时同样走组件接口取最高档；图片逐张按真实字节数取最大原图",
-      "sha256": "ef298bd09db991368a3c9893a1b37ef7b9539f8fc60f72a515c88a9531c6c827",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/weibo-v8.mustard"
+      "sha256": "b6c458c72e03c06ea5b19fb0ef127c76b1a5b40da4bf07048b54705b15ce2c50",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/weibo-v1.8.0.mustard"
     },
     {
       "id": "xiaohongshu",
       "name": "小红书",
-      "version": 11,
+      "version": "1.11.0",
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
       "desc": "小红书：原图路径同时支持「notes_pre_post/<ID>」与裸 <ID> 两种形态（修复部分笔记取不到原图）；作者名兼容 nickName；图集探测并发 4；短链 iOS/桌面双形态兜底；短链跳回首页时明确报「可能已删除/私密」",
-      "sha256": "eb8d334222a9071bafe5356b35e812d9d9556509a676c7eb71f5615ff759f0a2",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v11.mustard"
+      "sha256": "834664c117e4191b939a6bd847bf6459fb0b0a75e993ddf8590b4995a3273bd8",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v1.11.0.mustard"
     },
     {
       "id": "xunlei",
       "name": "迅雷网盘",
-      "version": 4,
+      "version": "1.4.0",
       "spec": "1.0",
       "type": "drive",
       "minApp": "2.0.0",
       "desc": "迅雷网盘：分享链接列文件（匿名可读）+ 转存到临时目录取直链；需要宿主提供 access_token 与 X-Device-Id，captcha 签名缺省时降级为 NEED_HOST_FP",
-      "sha256": "448da789853110949faf1b2cd35adee0721ac842683dc8007b42ce69de777b42",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xunlei-v4.mustard"
+      "sha256": "d172d19102c5d7298764aa05dfb98e9893be4fed3a6aaf7e80c4d79bf0371d42",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xunlei-v1.4.0.mustard"
     }
   ]
 }
