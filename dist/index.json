@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generatedAt": "2026-12-14T12:34:50.243Z",
+  "generatedAt": "2026-12-15T02:49:28.121Z",
   "plugins": [
     {
       "id": "acfun",
@@ -203,13 +203,13 @@
     {
       "id": "xiaohongshu",
       "name": "小红书",
-      "version": 10,
+      "version": 11,
       "spec": "1.0",
       "type": "media",
       "minApp": "2.0.0",
-      "desc": "小红书：作者名兼容 nickName/nickname（修复下载文件名缺作者）；图集原图探测并发 4 张；优先 iOS SSR 页取笔记（少走一次登录跳转）",
-      "sha256": "57984838d12f681125c522e70735b521856266bcaa39e13ba3c01c057237b816",
-      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v10.mustard"
+      "desc": "小红书：原图路径同时支持「notes_pre_post/<ID>」与裸 <ID> 两种形态（修复部分笔记取不到原图）；作者名兼容 nickName；图集探测并发 4；短链 iOS/桌面双形态兜底；短链跳回首页时明确报「可能已删除/私密」",
+      "sha256": "eb8d334222a9071bafe5356b35e812d9d9556509a676c7eb71f5615ff759f0a2",
+      "url": "https://raw.githubusercontent.com/ayinos-halumot/Mustard-Plugins/main/dist/xiaohongshu-v11.mustard"
     },
     {
       "id": "xunlei",

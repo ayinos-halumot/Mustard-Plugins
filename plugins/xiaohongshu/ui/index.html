@@ -249,17 +249,24 @@
    *   页面 imageList[] 里还直接给了 fileId（形如 notes_pre_post/<ID>），优先用它。
    */
   function imagePathOf(u, fileId) {
+    // 原图路径有两种形态（都实测存在）：
+    //   1) 带目录：notes_pre_post/<ID>  → sns-img-bd.xhscdn.com/notes_pre_post/<ID>
+    //   2) 裸 ID：<ID>                  → sns-img-bd.xhscdn.com/<ID>
+    // 2026-12-15 实测：带目录的去掉目录会 404；裸 ID 加目录也会 404 —— 必须按页面给的形态原样用。
+    var okPath = function (x) {
+      return /^[0-9a-zA-Z_-]+\/[0-9a-zA-Z]{20,}$/.test(x) || /^[0-9a-zA-Z]{20,}$/.test(x);
+    };
     var fid = String(fileId || '')
       .replace(/\\u002F/gi, '/')
       .replace(/\\\//g, '/')
       .trim();
-    if (/^[0-9a-zA-Z_-]+\/[0-9a-zA-Z]{20,}/.test(fid)) return fid;
+    if (okPath(fid)) return fid;
     var path = String(u || '').split('?')[0].split('#')[0].replace(/^https?:\/\//i, '');
     var segs = path.split('/');
     // segs[0] = host，segs[1] = 时间桶，segs[2] = 散列；其余才是图片路径
     if (segs.length < 4) return '';
     var rest = segs.slice(3).join('/').split('!')[0];
-    return /^[0-9a-zA-Z_-]+\/[0-9a-zA-Z]{20,}/.test(rest) ? rest : '';
+    return okPath(rest) ? rest : '';
   }
 
   async function headOk(u) {
@@ -376,7 +383,9 @@
       stages.push({ url: 'https://www.xiaohongshu.com/discovery/item/' + noteId + query, headers: headersXhr() });
       stages.push({ url: 'https://www.xiaohongshu.com/explore/' + noteId + query, headers: headersExplore() });
     } else {
+      // 短链两条都试：iOS 页多数情况带 SSR 笔记体；个别笔记只对桌面形态放行
       stages.push({ url: target, headers: headersShort() });
+      stages.push({ url: target, headers: headersExplore() });
     }
 
     var html = '';
@@ -385,7 +394,15 @@
     var fatal = '';          // 'REMOVED' / 'BLOCKED:<code>' / 'HTTP_5XX:<code>'
     for (var si = 0; si < stages.length && !note; si++) {
       if (outOfBudget()) break;
-      var page = await mustard.request({ url: stages[si].url, as: 'text', headers: stages[si].headers, timeoutSec: 25 });
+      var page = null;
+      for (var attempt = 0; attempt < 2 && !page; attempt++) {
+        try {
+          page = await mustard.request({ url: stages[si].url, as: 'text', headers: stages[si].headers, timeoutSec: 25 });
+        } catch (eNet) {
+          if (attempt === 1) throw eNet;   // 两次都失败才把错误抛给外层
+          await new Promise(function (r) { setTimeout(r, 400); });
+        }
+      }
       html = (page && page.body) || '';
       status = Number(page && page.status) || 0;
       if (status === 404) { fatal = 'REMOVED'; continue; }
@@ -417,6 +434,15 @@
         return;
       }
       if (fatal.indexOf('HTTP_5XX') === 0) { fail('HTTP_5XX', '小红书服务异常（HTTP ' + fatal.split(':')[1] + '）'); return; }
+      // 短链被 302 回首页（页面上没有笔记 ID）：笔记已删除 / 设为私密 / 仅登录可见——
+      // 这种情况不能报「没拿到登录态」，否则用户会以为是登录坏了。
+      var landedHome = /xhslink\.com/.test(target) &&
+        !/"noteId"\s*:\s*"/.test(html) &&
+        !/\/(?:explore|discovery\/item)\/[0-9a-zA-Z]{10,}/.test(html);
+      if (landedHome) {
+        fail('REMOVED', '短链跳回了首页：这篇笔记可能已删除、被设为私密，或仅登录后可见');
+        return;
+      }
       var loginWall = /登录后查看|请登录|立即登录|扫码登录|登录即可/.test(html.slice(0, 60000));
       var hasToken = /xsec_token=/.test(target) || /"xsecToken"\s*:\s*"/.test(html);
       if (!sessionCookie) {
