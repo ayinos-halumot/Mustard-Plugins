@@ -174,7 +174,7 @@
     author = unescapeHtml(author).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
 
     var ctRaw = (html.match(/var\s+ct\s*=\s*"?(\d{10})/) || [])[1] || '';
-    var cover = unescapeHtml(metaContent(html, 'og:image'));
+    var cover = unescapeHtml(metaContent(html, 'og:image')).replace(/^http:\/\//i, 'https://');
 
     /* ───────── 图片收集 ───────── */
     var media = [];
